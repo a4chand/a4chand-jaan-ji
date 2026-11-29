@@ -59,10 +59,10 @@ body {
 .drawer-group-label { display: block; font-size: 12px; font-weight: 700; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; padding: 6px 10px 2px; }
 .drawer-sub { padding-left: 22px; }
 
-/* In-app notification toast (no bell): tap opens the chat / calls tab */
-.notify-toast { position: fixed; top: calc(10px + var(--safe-t)); left: 12px; right: 12px; z-index: 80; background: var(--panel); border: 1px solid var(--accent); border-radius: 12px; padding: 10px 12px; cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,.5); }
-.notify-toast strong { display: block; font-size: 14px; }
-.notify-toast span { font-size: 13px; color: var(--muted); display: block; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* No in-app notification toast in Chat V2 (removed 2026-11-29): new
+   messages show only as the unread badge next to the chat in the list. */
+
+/* Live "typing…" preview in the chat list (WhatsApp-style). */
 
 .contact-search { display: flex; gap: 8px; padding: 10px 12px 4px; background: var(--bg); }
 .contact-search input { flex: 1; background: var(--panel); border: none; border-radius: 10px; color: var(--text); padding: 10px 12px; font-size: 14px; outline: none; }
@@ -99,6 +99,7 @@ body {
 .chat-time { font-size: 12px; color: var(--muted); flex: 0 0 auto; }
 .chat-prev { display: flex; justify-content: space-between; gap: 8px; margin-top: 2px; }
 .chat-prev span { font-size: 13px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat-prev .typing-prev { color: var(--accent2); font-style: italic; }
 .unread-badge { flex: 0 0 auto; min-width: 20px; height: 20px; padding: 0 6px; border-radius: 10px; background: var(--accent2); color: #06281c; font-size: 12px; font-weight: 700; line-height: 20px; text-align: center; }
 .empty { padding: 48px 24px; text-align: center; color: var(--muted); font-size: 14px; line-height: 1.6; }
 .empty.big { font-size: 20px; color: var(--text); padding-top: 30vh; }

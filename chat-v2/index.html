@@ -120,6 +120,14 @@
         </div>
         <div id="thread-body" class="thread-body"></div>
         <div id="thread-typing" class="thread-typing hidden"></div>
+        <!-- Upload progress (video/image/document/voice): lives in the
+             THREAD, not in the media-preview sheet — the sheet closes the
+             moment Send is tapped, which used to hide the progress bar
+             exactly when the upload started. Format: "3.2 MB / 12.5 MB · 26%". -->
+        <div id="media-progress" class="media-progress hidden">
+          <div class="media-progress-track"><div id="media-progress-bar" class="media-progress-bar"></div></div>
+          <span id="media-progress-text">Uploading… 0%</span>
+        </div>
         <div class="composer">
           <!-- Voice recording bar: visible while recording, live seconds. -->
           <div id="voice-rec-bar" class="voice-rec-bar hidden">
@@ -152,10 +160,9 @@
   </div>
 </div>
 
-<!-- In-app notification toast (no bell anywhere in Chat V2): new messages /
-     calls for other chats appear here while the app is open; when the app
-     is backgrounded the service worker shows a system notification instead. -->
-<div id="notify-toast" class="notify-toast hidden" role="status"></div>
+<!-- No in-app notification toast/banner in Chat V2 (removed 2026-11-29):
+     a new message shows ONLY as the unread badge next to its chat in the
+     list; the phone notification bar (service worker / APK) is untouched. -->
 
 <!-- Attach sheet -->
 <div id="attach-sheet" class="sheet hidden">
@@ -202,11 +209,6 @@
   <div id="preview-sizes" class="preview-sizes">
     <div class="size-row"><span>HD — full quality</span><strong id="preview-size-hd">—</strong></div>
     <div class="size-row"><span>MP4 / Standard — smaller</span><strong id="preview-size-sd">—</strong></div>
-  </div>
-  <!-- Upload progress: MB sent / MB total + %, shown while the file uploads. -->
-  <div id="media-progress" class="media-progress hidden">
-    <div class="media-progress-track"><div id="media-progress-bar" class="media-progress-bar"></div></div>
-    <span id="media-progress-text">Uploading… 0%</span>
   </div>
   <button id="media-send-btn" class="btn-primary" type="button">Send</button>
 </div>

@@ -10,7 +10,9 @@
  *   GET  /api/chat-v2/conversations/:id/messages          -> {messages:[{id,conversationId,senderId,senderName,body,mediaType,mediaUrl,viewOnce,viewedOnce,durationSec,status:"sent"|"delivered"|"read",edited,editedAt,replyTo,createdAt}],hasMore}
  *   POST /api/chat-v2/conversations/:id/messages {body,mediaType?,mediaUrl?,mediaSize?,viewOnce?,durationSec?,replyTo?} -> 201
  *   POST /api/chat-v2/conversations/:id/typing {state:"typing"|"recording"|"none"} -> {ok,state}
- *   GET  /api/chat-v2/conversations/:id/typing -> {typing:[{userId,name,state,updatedAt}]} (fresh <6s, other members only)
+ *   GET  /api/chat-v2/conversations/:id/typing -> {typing:[{userId,name,state,updatedAt}]} (fresh <10s, other members only)
+ *   GET  /api/chat-v2/typing -> {typing:[{conversationId,userId,name,state,updatedAt}]} (bulk, for the chat-list preview)
+ *   POST /api/chat-v2/conversations/:id/delivered -> {ok,deliveredCount} (explicit delivery ack: a notification reached my device)
  *   POST /api/chat-v2/messages/reply {conversationId,notificationId?,body} -> 201
  *   PATCH /api/chat-v2/messages/:id {body}                (edit own, <=15 min)
  *   POST /api/chat-v2/messages/:id/delete {mode:"for-me"|"for-everyone"}
@@ -49,7 +51,10 @@
  *    feature is marked unavailable. 401 shows the login gate.
  *  - Ticks come from server message.status only: sent = single grey tick,
  *    delivered = double grey ticks, read = double BLUE ticks. Delivered
- *    means the other side actually fetched the message (never just "online").
+ *    means the recipient's device actually received it (explicit delivery
+ *    ack: a notification reached them, or a foreground thread fetch) —
+ *    NEVER merely "online" and NEVER a background/hidden fetch. Read means
+ *    the recipient opened the chat (markRead, foreground only).
  *  - Delivery is poll-based (no WebSocket in this app): the open thread
  *    re-fetches every 2s and the list every 5s, so a message appears on the
  *    other side within ~2s and the double tick follows within ~2s after
@@ -233,7 +238,7 @@
   function setOfflineNote() { var n = $("backend-note"); if (n) n.classList.toggle("hidden", !apiDown); var d = $("net-dot"); if (d) d.classList.toggle("offline", !navigator.onLine || apiDown); }
   function showGate() { var g = $("login-gate"); if (g) g.classList.remove("hidden"); var m = $("main"); if (m) m.classList.add("hidden"); }
 
-  var state = { filter: "all", tab: "chats", openConv: null, conversations: [], threadMessages: [], notifs: [], presence: {}, calls: [], query: "", contacts: {} };
+  var state = { filter: "all", tab: "chats", openConv: null, conversations: [], threadMessages: [], notifs: [], presence: {}, calls: [], query: "", contacts: {}, listTyping: {} };
   var seenNotifIds = {};
   var lastConvSig = "";
   var presenceTimer = null;
@@ -442,12 +447,19 @@
       var online = p && state.presence[String(p.id)] && state.presence[String(p.id)].isOnline;
       var last = c.lastMessage;
       var dp = c.dpUrl || (p && p.dpUrl);
+      // Live "typing…" in the list preview (WhatsApp-style): while the peer
+      // is typing/recording in this chat, the preview shows that instead of
+      // the last message — even when the thread is not open.
+      var lt = state.listTyping[String(c.id)];
+      var prevHtml = lt
+        ? '<span class="typing-prev">' + esc(lt.name || "Someone") + (lt.state === "recording" ? " is recording voice…" : " is typing…") + "</span>"
+        : "<span>" + esc(last ? (last.body || "") : (c.lastPreview || "")) + "</span>";
       row.innerHTML =
         '<div class="avatar">' + (dp ? '<img src="' + esc(dp) + '" alt="" />' : esc(initials(displayName(c)))) + (online ? '<span class="online-dot"></span>' : "") + "</div>" +
         '<div class="chat-meta"><div class="chat-top"><span class="chat-name">' + esc(displayName(c)) +
         (c.isFavorite ? ' <span class="fav">★</span>' : "") + (c.isPinned ? ' <span class="fav">📌</span>' : "") +
         '</span><span class="chat-time">' + esc(fmtTime(last && last.createdAt)) + "</span></div>" +
-        '<div class="chat-prev"><span>' + esc(last ? (last.body || "") : (c.lastPreview || "")) + "</span>" +
+        '<div class="chat-prev">' + prevHtml +
         ((convUnread(c) > 0) ? '<span class="unread-badge">' + (convUnread(c) > 99 ? "99+" : convUnread(c)) + "</span>" : "") +
         "</div></div>";
       row.addEventListener("click", function () { openChat(c); });
@@ -529,7 +541,10 @@
   }
   var lastAutoReadAt = 0;
   function fetchThread(c) {
-    api("/api/chat-v2/conversations/" + encodeURIComponent(c.id) + "/messages").then(function (j) {
+    // Delivery ack rides ONLY on a foreground fetch (?deliver=1): a
+    // background/hidden fetch must not flip the sender's tick to double.
+    var url = "/api/chat-v2/conversations/" + encodeURIComponent(c.id) + "/messages" + (document.hidden ? "" : "?deliver=1");
+    api(url).then(function (j) {
       if (!j) return;
       var msgs = Array.isArray(j) ? j : (j.messages || []);
       if (state.openConv && String(state.openConv.id) === String(c.id)) {
@@ -538,7 +553,8 @@
         // The other side is looking at this thread: mark their messages
         // read as soon as they arrive here, so THEIR double tick turns
         // blue within ~2s instead of only when I reopen the chat.
-        var hasUnreadPeer = msgs.some(function (m) { return String(m.senderId) !== String(me && me.id) && m.status !== "read"; });
+        // Foreground only — a hidden/background fetch must not auto-read.
+        var hasUnreadPeer = !document.hidden && msgs.some(function (m) { return String(m.senderId) !== String(me && me.id) && m.status !== "read"; });
         if (hasUnreadPeer && Date.now() - lastAutoReadAt > 3000) {
           lastAutoReadAt = Date.now();
           markRead(c);
@@ -549,10 +565,14 @@
   // Fast thread poll (2s) while a chat is open: new messages appear on the
   // other side within ~2s (zero-minute delay in practice — this app has no
   // WebSocket, polling is the delivery path). Started/stopped with the thread.
+  // Hidden tab/app: polling PAUSES — a background fetch must not flip the
+  // sender's ticks to delivered/read while nobody is looking. On visible
+  // again the visibilitychange handler re-fetches at once.
   var threadTimer = null;
   function startThreadPoll(c) {
     stopThreadPoll();
     threadTimer = setInterval(function () {
+      if (document.hidden) return;
       if (!state.openConv || String(state.openConv.id) !== String(c.id)) { stopThreadPoll(); return; }
       fetchThread(state.openConv);
       pollTyping(state.openConv);
@@ -565,23 +585,74 @@
   // The sender publishes its own live state for the OPEN conversation only
   // (POST .../typing {state}); the other side sees it on the same 2s
   // thread poll, rendered into the existing #thread-typing div (WhatsApp-
-  // style animated dots / pulsing mic). It clears when they stop typing
-  // (3s idle), send the message, or close the thread — and the server
-  // drops states older than ~6s, so a crashed tab's indicator clears
-  // by itself. Recording takes priority in the label when both are set.
-  var typingLastSentAt = 0, typingLastState = "none", typingIdleTimer = null;
+  // style animated dots / pulsing mic), and in the chat-list preview via
+  // the bulk GET /api/chat-v2/typing (5s list poll). It clears when they
+  // stop typing (5s idle), send the message, or close the thread — and the
+  // server drops states older than ~10s, so a crashed tab's indicator
+  // clears by itself. Recording takes priority in the label when both are set.
+  //
+  // WHY it did not show before: publishTyping fired ONCE per burst and the
+  // server row expired after ~6s — a voice recording longer than 6s, or a
+  // user who typed a few words and then paused to think, went silent on
+  // the other side even though they were still composing. Now a keep-alive
+  // re-publishes the live state every 2s for as long as the composer holds
+  // text (or recording runs), so B sees "typing…" steadily until A sends,
+  // empties the composer, or leaves the chat.
+  var typingLastSentAt = 0, typingLastState = "none", typingIdleTimer = null, typingKeepAliveTimer = null;
   function publishTyping(state) {
     var c = state.openConv; if (!c) return;
+    if (state === "none") { stopTypingKeepAlive(); }
     var now = Date.now();
     if (state === typingLastState && state !== "none" && now - typingLastSentAt < 2000) return; // throttle re-sends to 1 per 2s
     typingLastState = state; typingLastSentAt = now;
     apiPost("/api/chat-v2/conversations/" + encodeURIComponent(c.id) + "/typing", { state: state });
+    if (state !== "none") startTypingKeepAlive();
   }
+  function startTypingKeepAlive() {
+    if (typingKeepAliveTimer) return;
+    typingKeepAliveTimer = setInterval(function () {
+      // Re-publish the CURRENT live state (typing, or recording while the
+      // mic runs) so the server row never expires mid-composition. The
+      // throttle inside publishTyping caps this at 1 send per 2s.
+      if (!state.openConv) { stopTypingKeepAlive(); return; }
+      if (typingLastState === "recording") { publishTyping("recording"); return; }
+      if ($("composer-input") && $("composer-input").value.trim().length > 0) publishTyping("typing");
+      else publishTyping("none");
+    }, 2000);
+  }
+  function stopTypingKeepAlive() { if (typingKeepAliveTimer) clearInterval(typingKeepAliveTimer); typingKeepAliveTimer = null; }
   function publishTypingIdle() {
     if (typingIdleTimer) clearTimeout(typingIdleTimer);
-    typingIdleTimer = setTimeout(function () { publishTyping("none"); }, 3000);
+    typingIdleTimer = setTimeout(function () { publishTyping("none"); }, 5000);
   }
   function clearTypingIndicator() { var el = $("thread-typing"); if (el) { el.classList.add("hidden"); el.innerHTML = ""; } }
+  // Bulk typing for the chat list (5s list poll): who is typing in which
+  // chat right now. Re-renders the list only when the map actually
+  // changed, so the list does not rebuild (and lose scroll) every 5s.
+  var lastListTypingSig = "";
+  function pollTypingList() {
+    if (document.hidden) return;
+    api("/api/chat-v2/typing").then(function (j) {
+      var map = {};
+      var list = (j && Array.isArray(j.typing)) ? j.typing : [];
+      list.forEach(function (t) { map[String(t.conversationId)] = { name: t.name || "Someone", state: t.state }; });
+      var sig = JSON.stringify(map);
+      if (sig === lastListTypingSig) return;
+      lastListTypingSig = sig;
+      state.listTyping = map;
+      renderChats();
+    });
+  }
+  // Explicit delivery ack: "a notification reached my device, so the
+  // sender's single tick may become double". Called (once per notification)
+  // when the foreground notification poll sees a fresh chat notification,
+  // and by the APK NotifyService after it posts the system notification.
+  var ackedNotifIds = {};
+  function ackDelivered(convId, notifKey) {
+    if (!convId) return;
+    if (notifKey) { if (ackedNotifIds[notifKey]) return; ackedNotifIds[notifKey] = true; }
+    apiPost("/api/chat-v2/conversations/" + encodeURIComponent(convId) + "/delivered", {});
+  }
   function pollTyping(c) {
     api("/api/chat-v2/conversations/" + encodeURIComponent(c.id) + "/typing").then(function (j) {
       if (!state.openConv || String(state.openConv.id) !== String(c.id)) return;
@@ -902,36 +973,43 @@
   }
 
   // ---------- polling: notifications (system only) + conversations (15s) ----------
-  // NOTIFICATION SPEED: the notification inbox is polled every 1s while
-  // the app is open/foregrounded (pollNotifsFast) — the old 5s pollAll
-  // meant a message could sit up to 5s before the phone's notification
-  // bar / in-app toast appeared. Honest limits: foreground = ~1s (this
-  // poll); background tab = ~1s while the page is alive, via the service
-  // worker; FULLY CLOSED app = only Firebase push (FCM) can wake the
-  // phone, and FCM is NOT configured (see FCM-SETUP.md) — no 1s claim
-  // there. The thread poll stays 2s (messages appear within ~2s).
+  // NOTIFICATION RULE (2026-11-29): there is NO in-app notification
+  // banner/popup/toast inside Chat V2 at all. When a message arrives:
+  //   * the per-chat unread count badge (1, 2, 3…) next to that chat in
+  //     the chat list goes up — exactly like WhatsApp — via
+  //     refreshConversations() in pollAll below;
+  //   * the phone's notification BAR still shows it: when the app is
+  //     backgrounded/hidden, new items go to the service worker, which
+  //     shows a SYSTEM notification (notifySystem); when foregrounded,
+  //     a fresh chat notification is a delivery ack (ackDelivered) — the
+  //     notification reached this device, so the sender gets a double
+  //     tick — and nothing pops up inside the app.
+  // The 1s foreground inbox poll stays: it is what makes badges and
+  // delivery acks fast. FULLY CLOSED app = only Firebase push (FCM) can
+  // wake the phone, and FCM is NOT configured (see FCM-SETUP.md).
   var NOTIF_POLL_MS = 1000, notifTimer = null;
   function mapPendingNotif(p) { return { id: "p" + (p.id || p.refId || uid()), title: p.title || "New message", body: p.body || "", actorName: p.actorName || "", createdAt: p.createdAt || Date.now(), section: p.section || "chat-v2", refType: p.refType || "", refId: p.refId || null }; }
   function pollNotifsFast() {
     if (!me || document.hidden) return; // backgrounded: SW path handles it
     api("/api/notifications").then(function (j) {
-      if (j) { state.notifs = j.notifications || []; checkNewNotifs(state.notifs); }
+      if (j) { state.notifs = j.notifications || []; handleNewNotifs(state.notifs); }
     });
     api("/api/notifications/pending").then(function (j) {
-      if (j && Array.isArray(j.pending)) { checkNewNotifs(j.pending.map(mapPendingNotif)); }
+      if (j && Array.isArray(j.pending)) { handleNewNotifs(j.pending.map(mapPendingNotif)); }
     });
   }
   function pollAll() {
     if (!me) return;
     api("/api/notifications").then(function (j) {
-      if (j) { state.notifs = j.notifications || []; checkNewNotifs(state.notifs); }
+      if (j) { state.notifs = j.notifications || []; handleNewNotifs(state.notifs); }
     });
     api("/api/notifications/pending").then(function (j) {
-      if (j && Array.isArray(j.pending)) { checkNewNotifs(j.pending.map(mapPendingNotif)); }
+      if (j && Array.isArray(j.pending)) { handleNewNotifs(j.pending.map(mapPendingNotif)); }
     });
     refreshConversations();
+    pollTypingList();
     pollIncomingCalls();
-    if (state.openConv) fetchThread(state.openConv);
+    if (state.openConv && !document.hidden) fetchThread(state.openConv);
     setOfflineNote();
     var mp = $("my-presence"); if (mp) { mp.textContent = navigator.onLine ? "online" : "offline"; mp.classList.toggle("presence-online", navigator.onLine); }
   }
@@ -953,8 +1031,11 @@
     } catch (e) {}
   }
   // New items -> SYSTEM notification via the service worker when the app is
-  // backgrounded (phone bar), IN-APP toast when it is open. No bell anywhere.
-  function checkNewNotifs(items) {
+  // backgrounded (phone bar), delivery ack + unread badge when it is open.
+  // There is deliberately NO in-app toast/banner/popup here — a message
+  // arriving while Chat V2 is open shows ONLY as the unread badge next to
+  // its chat in the list (refreshConversations in pollAll), like WhatsApp.
+  function handleNewNotifs(items) {
     var fresh = [];
     items.forEach(function (n) {
       var key = String(n.id);
@@ -962,28 +1043,16 @@
     });
     if (!fresh.length) return;
     fresh.forEach(function (n) {
-      // A message in the thread I am already looking at needs no toast.
+      // A message in the thread I am already looking at needs no ack here:
+      // the foreground thread fetch (?deliver=1) already delivers it, and
+      // the open thread auto-marks it read.
       if (!document.hidden && n.refType === "chat_v2_conversation" && state.openConv && String(n.refId) === String(state.openConv.id)) return;
-      if (document.hidden) notifySystem(n);
-      else showToast(n);
+      if (document.hidden) { notifySystem(n); return; }
+      // Foreground: the notification reached this device — ack delivery so
+      // the sender's tick goes double. Calls need nothing here: the
+      // incoming-call overlay is polled separately every 2s.
+      if (n.refType === "chat_v2_conversation" && n.refId) ackDelivered(n.refId, "n" + String(n.id));
     });
-  }
-  var toastTimer = null;
-  function showToast(n) {
-    var t = $("notify-toast"); if (!t) return;
-    var title = n.actorName ? n.actorName : (n.title || "A4CHAND Chat V2");
-    t.innerHTML = "<strong>" + esc(title) + "</strong><span>" + esc(n.body || n.title || "New message") + "</span>";
-    t.classList.remove("hidden");
-    t.onclick = function () {
-      t.classList.add("hidden");
-      if (n.refType === "chat_v2_call") { switchTab("calls"); fetchCalls(); return; }
-      if (n.refType === "chat_v2_conversation" && n.refId) {
-        var c = state.conversations.find(function (x) { return String(x.id) === String(n.refId); });
-        if (c) openChat(c);
-      }
-    };
-    if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { t.classList.add("hidden"); }, 5000);
   }
   function notifySystem(n) {
     var payload = { type: "notify", title: n.actorName ? n.actorName : (n.title || "A4CHAND Chat V2"), body: n.body || n.title || "New message", tag: "a4cv2-" + String(n.id), conversationId: n.refId || n.conversationId || null, notificationId: n.id, url: "./index.html" };
@@ -1375,8 +1444,12 @@
         r.readAsDataURL(f);
       } else {
         // Document / audio: upload the real file first, then send the URL.
+        // Progress shows live in the thread ("3.2 MB / 12.5 MB · 26%"),
+        // exactly like video/image — it used to upload with no progress.
         if (f.size > CHATV2_MAX_UPLOAD) { showModal("Attach", "<p>This file is " + esc(fmtMB(f.size)) + " — the limit is 15 MB.</p>", "OK"); return; }
-        apiUpload(f).then(function (up) {
+        setMediaProgress(0, 0, f.size);
+        apiUpload(f, function (loaded, total) { setMediaProgress(total > 0 ? loaded / total : 0, loaded, total); }).then(function (up) {
+          var wrap = $("media-progress"); if (wrap) wrap.classList.add("hidden");
           if (!up) { showModal("Attach", "<p>Upload failed — " + esc(apiUploadLastError || "check your connection and try again.") + "</p>", "OK"); return; }
           sendMessage(c, { body: f.name, mediaType: isAudio ? "audio" : "document", mediaUrl: up.url, mediaSize: up.size || f.size });
         });
@@ -1768,7 +1841,7 @@
   if ("serviceWorker" in navigator) {
     navigator.serviceWorker.addEventListener("message", function (ev) {
       var d = ev.data || {};
-      if (d.type === "pending" && Array.isArray(d.items)) checkNewNotifs(d.items);
+      if (d.type === "pending" && Array.isArray(d.items)) handleNewNotifs(d.items);
     });
   }
 
@@ -1885,6 +1958,9 @@
         hiddenOfflineTimer = null;
         heartbeat();
         flushOutbox(); pollAll(); pollNotifsFast();
+        // Coming back to a thread: re-fetch + re-poll typing at once
+        // (the thread poll paused while hidden) instead of waiting ≤2s.
+        if (state.openConv) { fetchThread(state.openConv); pollTyping(state.openConv); }
       }
     });
     // Deep link: panel Channels entry opens /chat-v2/index.html?view=channels

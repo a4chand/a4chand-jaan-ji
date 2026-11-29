@@ -186,17 +186,18 @@ check("(c) unread: sender total 0", r.status === 200 && r.json?.totalUnread === 
 r = await req("GET", "/api/notifications/unread-by-section", admin.token);
 check("(c) panel-section badge endpoint NOT added (404)", r.status === 404, `got ${r.status}`);
 
-// ---------- (d) ticks: sent -> delivered (fetch) -> read (blue) ----------
-// user2 never heartbeats: offline. Admin sends, sees 'sent'; user2 fetches,
-// admin then sees 'delivered'; user2 marks read, admin sees 'read'.
+// ---------- (d) ticks: sent -> delivered (foreground fetch / ack) -> read (blue) ----------
+// user2 never heartbeats: offline. Admin sends, sees 'sent'; user2 fetches
+// (foreground, ?deliver=1), admin then sees 'delivered'; user2 marks read,
+// admin sees 'read'. A PLAIN fetch (no ?deliver=1) does NOT deliver — see (d2).
 r = await req("POST", "/api/chat-v2/conversations", admin.token, { username: "Test User 2" });
 const dm2Id = r.json?.id;
 await req("POST", `/api/chat-v2/conversations/${dm2Id}/messages`, admin.token, { body: "Tick test" });
 r = await req("GET", `/api/chat-v2/conversations/${dm2Id}/messages`, admin.token);
 check("(d) tick: sent while recipient offline", r.status === 200 && r.json?.messages?.[0]?.status === "sent", `got ${JSON.stringify(r.json?.messages?.map((m) => m.status))}`);
-await req("GET", `/api/chat-v2/conversations/${dm2Id}/messages`, u2.token);
+await req("GET", `/api/chat-v2/conversations/${dm2Id}/messages?deliver=1`, u2.token);
 r = await req("GET", `/api/chat-v2/conversations/${dm2Id}/messages`, admin.token);
-check("(d) tick: delivered after recipient fetches", r.json?.messages?.[0]?.status === "delivered", `got ${JSON.stringify(r.json?.messages?.map((m) => m.status))}`);
+check("(d) tick: delivered after recipient foreground fetches (?deliver=1)", r.json?.messages?.[0]?.status === "delivered", `got ${JSON.stringify(r.json?.messages?.map((m) => m.status))}`);
 r = await req("POST", `/api/chat-v2/conversations/${dm2Id}/read`, u2.token);
 check("(d) mark read 200", r.status === 200, `got ${r.status}`);
 r = await req("GET", `/api/chat-v2/conversations/${dm2Id}/messages`, admin.token);
@@ -212,6 +213,42 @@ await req("POST", `/api/chat-v2/conversations/${dmId}/messages`, admin.token, { 
 r = await req("GET", `/api/chat-v2/conversations/${dmId}/messages`, admin.token);
 const lastMsg = r.json?.messages?.[r.json.messages.length - 1];
 check("(d) tick: still SENT after recipient heartbeat only (online != delivered)", lastMsg?.status === "sent", `got ${JSON.stringify(r.json?.messages?.map((m) => m.status))}`);
+
+// ---------- (d2) ticks: delivery is an EXPLICIT ack, never any fetch ----------
+// A plain GET (background/hidden fetch, no ?deliver=1) must NOT flip the
+// tick — that was the false double-tick bug live (recipient "offline" yet
+// double tick, because a background poll fetched). Only ?deliver=1 (a
+// foreground fetch) or POST .../delivered (notification reached the
+// device) flips sent -> delivered.
+await req("POST", `/api/chat-v2/conversations/${dmId}/messages`, admin.token, { body: "ack-only tick test" });
+r = await req("GET", `/api/chat-v2/conversations/${dmId}/messages`, u1.token);
+check("(d2) tick: plain GET by recipient does NOT deliver (read-only)", r.json?.messages?.[r.json.messages.length - 1]?.status === "sent", `got ${JSON.stringify(r.json?.messages?.map((m) => m.status))}`);
+r = await req("GET", `/api/chat-v2/conversations/${dmId}/messages`, admin.token);
+check("(d2) tick: still SENT for sender after recipient plain GET", r.json?.messages?.[r.json.messages.length - 1]?.status === "sent", `got ${JSON.stringify(r.json?.messages?.map((m) => m.status))}`);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/delivered`, u2.token, {});
+check("(d2) tick: POST delivered by non-member: 403", r.status === 403, `got ${r.status}`);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/delivered`, u1.token, {});
+check("(d2) tick: POST delivered 200 + count >= 1 (acks ALL pending sent in the chat)", r.status === 200 && r.json?.deliveredCount >= 1, `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("GET", `/api/chat-v2/conversations/${dmId}/messages`, admin.token);
+check("(d2) tick: delivered after explicit ack (notification reached device)", r.json?.messages?.[r.json.messages.length - 1]?.status === "delivered", `got ${JSON.stringify(r.json?.messages?.map((m) => m.status))}`);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/delivered`, u1.token, {});
+check("(d2) tick: delivered ack is idempotent (2nd ack count 0)", r.status === 200 && r.json?.deliveredCount === 0, `got ${r.status} ${r.text.slice(0, 160)}`);
+await req("POST", `/api/chat-v2/conversations/${dmId}/messages`, admin.token, { body: "foreground fetch test" });
+r = await req("GET", `/api/chat-v2/conversations/${dmId}/messages?deliver=1`, u1.token);
+r = await req("GET", `/api/chat-v2/conversations/${dmId}/messages`, admin.token);
+check("(d2) tick: delivered after foreground fetch (?deliver=1)", r.json?.messages?.[r.json.messages.length - 1]?.status === "delivered", `got ${JSON.stringify(r.json?.messages?.map((m) => m.status))}`);
+r = await req("POST", "/api/chat-v2/conversations/999999/delivered", u1.token, {});
+check("(d2) tick: POST delivered to unknown conversation: 404", r.status === 404, `got ${r.status}`);
+
+// ---------- (d3) typing: bulk endpoint for the chat-list preview ----------
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/typing`, u1.token, { state: "typing" });
+r = await req("GET", "/api/chat-v2/typing", admin.token);
+check("(d3) typing: bulk endpoint shows live typing with conversationId", r.status === 200 && r.json?.typing?.some((t) => t.conversationId === dmId && t.userId === u1.user.id && t.state === "typing"), `got ${r.status} ${r.text.slice(0, 200)}`);
+r = await req("GET", "/api/chat-v2/typing", u1.token);
+check("(d3) typing: bulk endpoint hides my own typing state", r.status === 200 && Array.isArray(r.json?.typing) && r.json.typing.length === 0, `got ${JSON.stringify(r.json)}`);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/typing`, u1.token, { state: "none" });
+r = await req("GET", "/api/chat-v2/typing", admin.token);
+check("(d3) typing: bulk endpoint clears after none", r.status === 200 && Array.isArray(r.json?.typing) && r.json.typing.length === 0, `got ${JSON.stringify(r.json)}`);
 
 // ---------- (e) presence ----------
 r = await req("POST", "/api/chat-v2/presence/heartbeat", u1.token);

@@ -249,11 +249,11 @@ check("media: audio renders a player, document renders a download link",
 check("profile: Settings saves via POST /api/chat-v2/profile (name/username/dpUrl), DP uploaded, avatar re-rendered",
   js.includes('"/api/chat-v2/profile"') && js.includes("renderMyAvatar") && !js.includes("/api/auth/profile") &&
   js.includes("Saved — shows on your panel dashboard and in chats.") && js.includes("already taken"));
-check("notifications: in-app toast for new messages/calls while open (no bell), SW path kept",
-  html.includes('id="notify-toast"') && js.includes("showToast") && js.includes("notify-toast") && js.includes("notifySystem") &&
+check("notifications: NO in-app toast while open (badge only), SW system path kept (2026-11-29 rule change)",
+  !html.includes('id="notify-toast"') && !js.includes("showToast") && !js.includes("notify-toast") && js.includes("notifySystem") &&
   !html.includes("btn-bell") && !js.includes("btn-bell"));
-check("notifications: pending fan-out keeps refType so toasts open the right chat/call",
-  js.includes("refType: p.refType") && js.includes('refType === "chat_v2_call"'));
+check("notifications: pending fan-out keeps refType so delivery acks target the right conversation",
+  js.includes("refType: p.refType") && js.includes('refType === "chat_v2_conversation"') && js.includes("ackDelivered(n.refId")); 
 
 // (24) Fix round 2026-11-29: voice bar, upload progress, call-signal bug,
 // parent-chrome hiding (no bell in V2), offline-within-1s.
@@ -408,6 +408,42 @@ check("thread: openChat hides home chrome (setHomeChrome(true))", js.includes("s
 check("thread: switchTab restores home chrome (setHomeChrome(false))", js.includes("setHomeChrome(false)"));
 check("thread: thread-back goes through switchTab (restores header)", js.includes('switchTab("chats")'));
 check("thread: thread still fills screen (flex column #main + #views flex:1)", css.includes("#views { flex: 1 1 auto"));
+
+// (NOTIF) No in-app notification banner/popup/toast inside Chat V2:
+// a new message shows ONLY as the per-chat unread badge in the list.
+// The phone notification bar (service worker system notification) stays.
+check("notif: no showToast / notify-toast anywhere in chat-v2", !js.includes("showToast") && !js.includes("notify-toast") && !html.includes("notify-toast") && !html.includes('id="notify-toast"') && !css.includes(".notify-toast"));
+check("notif: no checkNewNotifs (replaced by handleNewNotifs)", !js.includes("checkNewNotifs") && js.includes("function handleNewNotifs("));
+check("notif: foreground poll acks delivery + refreshes badges, never toasts", js.includes("ackDelivered(n.refId") && js.includes("function ackDelivered(") && js.includes("/delivered"));
+check("notif: backgrounded still goes to the service worker (phone bar)", js.includes("notifySystem(n)") && js.includes("navigator.serviceWorker.controller.postMessage"));
+check("notif: unread badge per chat + tab badge kept (WhatsApp-style)", js.includes('class="unread-badge"') && js.includes("unread-badge") && js.includes("tab-badge-chats") && js.includes("function refreshConversations("));
+check("notif: SW still shows system notifications (phone bar untouched)", sw.includes("showNotification") && sw.includes("registration.showNotification"));
+
+// (TYPING) Keep-alive: typing/recording re-published every 2s while
+// composing, so the indicator no longer expires mid-sentence/recording.
+check("typing: keep-alive interval re-publishes live state every 2s", js.includes("function startTypingKeepAlive(") && js.includes("setInterval(function ()") && js.includes("typingKeepAliveTimer"));
+check("typing: publishTyping(none) stops the keep-alive", js.includes('if (state === "none") { stopTypingKeepAlive(); }'));
+check("typing: idle timeout is 5s (not 3s) before clearing", js.includes("}, 5000);") && js.includes("publishTyping(\"none\")"));
+check("typing: bulk list endpoint polled + list preview shows typing…", js.includes("function pollTypingList(") && js.includes("/api/chat-v2/typing") && js.includes("typing-prev") && css.includes(".typing-prev"));
+check("typing: thread poll + list poll pause when hidden, resume on visible", js.includes("if (document.hidden) return;") && js.includes("fetchThread(state.openConv); pollTyping(state.openConv);"));
+check("typing: recording uses the same keep-alive (no 6s expiry)", js.includes('if (typingLastState === "recording") { publishTyping("recording"); return; }'));
+
+// (TICKS) Delivery is an explicit ack, never a background fetch: the
+// thread fetch carries ?deliver=1 only when visible, auto-read is
+// foreground-only, and the APK acks after posting the bar notification.
+check("ticks: fetchThread sends ?deliver=1 only when visible", js.includes('"?deliver=1"') && js.includes("document.hidden ? \"\" : \"?deliver=1\""));
+check("ticks: pollAll skips the thread fetch when hidden", js.includes("if (state.openConv && !document.hidden) fetchThread(state.openConv);"));
+check("ticks: auto-read in fetchThread is foreground-only", js.includes("var hasUnreadPeer = !document.hidden &&"));
+check("ticks: APK NotifyService acks delivered after posting the bar notification", fs.readFileSync("/home/hatch/workspace/zip-to-app/apk/a4chand-app/app/src/main/java/com/a4chand/jaanji/NotifyService.java", "utf8").includes("/delivered") && fs.readFileSync("/home/hatch/workspace/zip-to-app/apk/a4chand-app/app/src/main/java/com/a4chand/jaanji/NotifyService.java", "utf8").includes("postChatNotification(n, convId)"));
+
+// (PROGRESS) Video/image/document/voice upload progress lives in the
+// THREAD (not in the preview sheet that closes on Send) and shows
+// "X.X MB / Y.Y MB · Z%".
+check("progress: #media-progress is in the thread view, NOT in the preview sheet", (() => { const sheetStart = html.indexOf('id="media-preview-sheet"'); const prog = html.indexOf('id="media-progress"'); const thread = html.indexOf('id="view-thread"'); return prog > thread && (sheetStart === -1 || prog < sheetStart); })());
+check("progress: text format is MB sent / MB total · %", js.includes('fmtMB(loaded) + " / " + fmtMB(total)'));
+check("progress: document/audio attach path now reports progress too", js.includes("setMediaProgress(0, 0, f.size);"));
+check("progress: voice upload progress kept in the recording bar", js.includes("$(\"voice-rec-status\").textContent") && js.includes('fmtMB(loaded) + " / " + fmtMB(total)'));
+check("perm: APK file chooser also offers video capture (not photo-only)", apkMain.includes("ACTION_VIDEO_CAPTURE"));
 
 console.log(`\n${pass} passed, ${fail} failed`);
 console.log("NOTE: no headless browser (chromium/playwright/jsdom) is installed in this VM, so the 360x800 / 390x844 mobile-viewport measurement was done by CSS audit (100dvh/100svh + safe-area-inset + no mobile max-width + viewport-fit=cover), not by rendered pixels. Re-measure on a real phone / emulator before calling layout final. Two-peer WebRTC media is covered separately by test/chat-v2-webrtc-test.mjs (headless Chrome under ~/.cache/puppeteer) — see its header for the VM ICE-transport limit.");

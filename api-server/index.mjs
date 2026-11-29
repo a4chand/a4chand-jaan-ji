@@ -73345,7 +73345,7 @@ async function ensureChatV2() {
     await db.execute(sql`ALTER TABLE "chat_v2_messages" ADD COLUMN IF NOT EXISTS "viewed_once_by" jsonb DEFAULT '[]' NOT NULL`);
     await db.execute(sql`ALTER TABLE "chat_v2_messages" ADD COLUMN IF NOT EXISTS "media_size" integer`);
     // Typing / recording indicators (Chat V2): one live row per
-    // (conversation, user); readers ignore rows older than ~6s so a
+    // (conversation, user); readers ignore rows older than ~10s so a
     // crashed tab's "typing..." clears by itself. No WebSocket.
     await db.execute(sql`
         CREATE TABLE IF NOT EXISTS "chat_v2_typing" (
@@ -73661,10 +73661,14 @@ async function chatV2UnreadCounts(userId) {
   return counts;
 }
 // Ticks, computed per recipient: sent (single grey) when stored, delivered
-// (double grey) when a recipient is online (heartbeat < 60s), has fetched
-// the message (status persisted as 'delivered' on GET), or has read it,
-// read (double blue) when read rows exist for the recipient(s). Group: blue
-// only when ALL members (other than the sender) have read it.
+// (double grey) ONLY when the recipient's device actually received it —
+// an explicit delivery ack (POST .../delivered, sent when a notification
+// reached their device, or a foreground thread fetch with ?deliver=1) —
+// read (double blue) when read rows exist for the recipient(s). Being
+// merely "online" (heartbeat) or a background/hidden fetch NEVER delivers:
+// that was the false double-tick bug — senders saw double ticks for users
+// whose net was off / who never received anything. Group: blue only when
+// ALL members (other than the sender) have read it.
 function chatV2ComputeStatus(msg, memberIds, readUserIds, onlineIds) {
   const recipients = memberIds.filter((id) => id !== msg.senderId);
   if (recipients.length === 0) return "sent";
@@ -74076,9 +74080,14 @@ var chatV2_default = (() => {
     }
   });
   // GET /conversations/:id/messages — paginated (?limit, ?before=<message id>).
-  // Hides deleted-for-everyone and my deleted-for-me. Fetching as a
-  // recipient upgrades 'sent' to 'delivered' (fetch = delivered); view-once
-  // media is returned only on the recipient's first fetch.
+  // Hides deleted-for-everyone and my deleted-for-me. Delivery is an
+  // EXPLICIT ack, never a side-effect of any fetch: only a foreground
+  // fetch (?deliver=1, sent by the web app only when the tab is visible)
+  // upgrades 'sent' to 'delivered' and consumes view-once media. A plain
+  // GET (background poll, hidden tab, list refresh) is read-only — that is
+  // what used to flip double ticks for recipients whose net was off / who
+  // never received anything. The delivery ack itself lives in
+  // POST /conversations/:id/delivered (notification reached the device).
   router.get("/conversations/:id/messages", requireAuth, async (req, res) => {
     try {
       const me = req.user;
@@ -74110,14 +74119,17 @@ var chatV2_default = (() => {
         return true;
       });
       const shaped = await chatV2ShapeMessages(visible.slice().reverse(), me.id, memberIds);
-      // Fetch side-effects for the recipient: mark sent -> delivered, and
-      // consume view-once media on first fetch.
+      // Foreground-only fetch side-effects: mark sent -> delivered, and
+      // consume view-once media on first foreground fetch. A background /
+      // hidden fetch (?deliver absent) changes nothing — the sender keeps
+      // a single tick until the recipient's device actually receives it.
+      const ackDeliver = req.query.deliver === "1" || req.query.deliver === "true";
       for (const m of visible) {
         try {
-          if (m.senderId !== me.id && m.status === "sent") {
+          if (ackDeliver && m.senderId !== me.id && m.status === "sent") {
             await db.update(chatV2MessagesTable).set({ status: "delivered" }).where(eq(chatV2MessagesTable.id, m.id));
           }
-          if (m.viewOnce && m.senderId !== me.id) {
+          if (ackDeliver && m.viewOnce && m.senderId !== me.id) {
             const seen = Array.isArray(m.viewedOnceBy) ? m.viewedOnceBy : [];
             if (!seen.includes(me.id)) {
               await db.update(chatV2MessagesTable).set({ viewedOnceBy: [...seen, me.id] }).where(eq(chatV2MessagesTable.id, m.id));
@@ -74169,7 +74181,7 @@ var chatV2_default = (() => {
   // POST /conversations/:id/typing {state:"typing"|"recording"|"none"} —
   // the sender publishes its own live state for the OPEN conversation only.
   // GET  /conversations/:id/typing -> {typing:[{userId,name,state,updatedAt}]}
-  // — other members' states, fresh (<6s) only, so a closed tab's
+  // — other members' states, fresh (<10s) only, so a closed tab's
   // "typing..." clears by itself. Members only: a non-member gets 403 and
   // a state set in one conversation never leaks into another.
   router.post("/conversations/:id/typing", requireAuth, async (req, res) => {
@@ -74208,7 +74220,7 @@ var chatV2_default = (() => {
       const members = await chatV2ConversationMembers(convId);
       if (!members.some((m) => m.userId === me.id)) { res.status(403).json({ error: "Not a member of this conversation" }); return; }
       const rows = await db.select().from(chatV2TypingTable).where(eq(chatV2TypingTable.conversationId, convId));
-      const freshCutoff = Date.now() - 6000;
+      const freshCutoff = Date.now() - 10000; // sender keep-alives every 2s; 10s tolerates poll jitter, still self-clears on crash
       const fresh = rows.filter((r) => r.userId !== me.id && r.updatedAt && new Date(r.updatedAt).getTime() >= freshCutoff);
       const userIds = fresh.map((r) => r.userId);
       const users = userIds.length ? await db.select().from(usersTable).where(inArray(usersTable.id, userIds)) : [];
@@ -74217,6 +74229,55 @@ var chatV2_default = (() => {
     } catch (err) {
       logger.error({ err }, "Failed to load Chat V2 typing state");
       res.status(500).json({ error: "Could not load typing state" });
+    }
+  });
+  // ---------- typing / recording indicators (bulk, for the chat list) ----------
+  // GET /typing -> {typing:[{conversationId,userId,name,state,updatedAt}]}
+  // — every live typing/recording state in MY conversations, fresh (<10s)
+  // only, other members only. The chat list polls this (5s) so B sees
+  // "typing…" in the row preview even without the thread open; the open
+  // thread polls the per-conversation endpoint every 2s instead.
+  router.get("/typing", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const memberships = await db.select().from(chatV2ConversationMembersTable).where(eq(chatV2ConversationMembersTable.userId, me.id));
+      const convIds = memberships.map((m) => m.conversationId);
+      if (!convIds.length) { res.json({ typing: [] }); return; }
+      const rows = await db.select().from(chatV2TypingTable).where(inArray(chatV2TypingTable.conversationId, convIds));
+      const freshCutoff = Date.now() - 10000;
+      const fresh = rows.filter((r) => r.userId !== me.id && r.updatedAt && new Date(r.updatedAt).getTime() >= freshCutoff);
+      const userIds = [...new Set(fresh.map((r) => r.userId))];
+      const users = userIds.length ? await db.select().from(usersTable).where(inArray(usersTable.id, userIds)) : [];
+      const nameById = new Map(users.map((u) => [u.id, u.name]));
+      res.json({ typing: fresh.map((r) => ({ conversationId: r.conversationId, userId: r.userId, name: nameById.get(r.userId) || "", state: r.state, updatedAt: r.updatedAt })) });
+    } catch (err) {
+      logger.error({ err }, "Failed to load Chat V2 typing states");
+      res.status(500).json({ error: "Could not load typing states" });
+    }
+  });
+  // POST /conversations/:id/delivered — explicit delivery ack from the
+  // RECIPIENT's device: "a notification reached me / I received these".
+  // Called by the web app when its foreground notification poll sees a
+  // fresh chat notification, by a foreground thread fetch, and by the APK
+  // NotifyService right after it posts the system notification. Marks my
+  // incoming 'sent' messages in this conversation 'delivered' (double grey
+  // tick for the sender). Idempotent; non-members get 403. It is the ONLY
+  // path (besides GET ?deliver=1) that flips sent -> delivered — a
+  // background fetch or a heartbeat alone never does.
+  router.post("/conversations/:id/delivered", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const convId = Number(req.params.id);
+      if (!Number.isSafeInteger(convId) || convId <= 0) { res.status(404).json({ error: "Conversation not found" }); return; }
+      const [conv] = await db.select().from(chatV2ConversationsTable).where(eq(chatV2ConversationsTable.id, convId));
+      if (!conv) { res.status(404).json({ error: "Conversation not found" }); return; }
+      const members = await chatV2ConversationMembers(convId);
+      if (!members.some((m) => m.userId === me.id)) { res.status(403).json({ error: "Not a member of this conversation" }); return; }
+      const updated = await db.update(chatV2MessagesTable).set({ status: "delivered" }).where(and(eq(chatV2MessagesTable.conversationId, convId), eq(chatV2MessagesTable.status, "sent"), sql`${chatV2MessagesTable.senderId} <> ${me.id}`)).returning({ id: chatV2MessagesTable.id });
+      res.json({ ok: true, deliveredCount: updated.length });
+    } catch (err) {
+      logger.error({ err }, "Failed to ack Chat V2 delivery");
+      res.status(500).json({ error: "Could not ack delivery" });
     }
   });
   // POST /messages/reply — notification-bar Reply action. The APK's FCM
