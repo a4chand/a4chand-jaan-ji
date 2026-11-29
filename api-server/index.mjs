@@ -59215,6 +59215,7 @@ __export(schema_exports, {
   orderSlotsTable: () => orderSlotsTable,
   orderSubmissionEventsTable: () => orderSubmissionEventsTable,
   panelsTable: () => panelsTable,
+  panelNotificationsTable: () => panelNotificationsTable,
   slotSchedulingConfigsTable: () => slotSchedulingConfigsTable,
   userPermissionsTable: () => userPermissionsTable,
   usersTable: () => usersTable
@@ -70897,6 +70898,28 @@ var draftOrdersTable = pgTable("draft_orders", {
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
 });
 
+// ../../lib/db/src/schema/panel-notifications.ts
+// Panel notifications: fan-out inbox. One row per (event, recipient).
+// dedupe_key is unique per recipient, so a repeated fan-out for the same
+// event never duplicates a row (INSERT ... ON CONFLICT (dedupe_key)
+// DO NOTHING in notifyPanelUsers below).
+var panelNotificationsTable = pgTable("panel_notifications", {
+  id: serial("id").primaryKey(),
+  recipientUserId: integer("recipient_user_id").notNull(),
+  actorUserId: integer("actor_user_id"),
+  actorName: text("actor_name").notNull().default(""),
+  section: text("section").notNull(),
+  kind: text("kind").notNull(),
+  title: text("title").notNull(),
+  body: text("body").notNull().default(""),
+  itemName: text("item_name").notNull().default(""),
+  refType: text("ref_type").notNull().default(""),
+  refId: integer("ref_id"),
+  dedupeKey: text("dedupe_key").unique(),
+  isRead: boolean("is_read").notNull().default(false),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+
 // ../../lib/db/src/index.ts
 var { Pool: Pool3 } = esm_default;
 if (!process.env.DATABASE_URL) {
@@ -72525,6 +72548,7 @@ router8.post("/", requireAdmin, uploadFields, async (req, res) => {
       websiteLink: normalizeWebsiteLink(req.body?.websiteLink ?? req.body?.website_link),
       createdByUserId: user.id
     }).returning();
+    await notifyPanelUsers({ actorUser: user, section: "editors", kind: "editors_upload", title: "New editor uploaded", body: `${row.title} was added to Editors & Updates`, itemName: row.title, refType: "editors_item", refId: row.id, dedupeKey: `editors_upload:${row.id}` });
     res.status(201).json(toPublic2(row));
   } catch (err) {
     logger.error({ err }, "Failed to create editors item");
@@ -72569,6 +72593,7 @@ router8.post("/:id/files", requireAdmin, uploadFields, async (req, res) => {
       patch.videoName = fileName(video);
     }
     const [row] = await db.update(editorsItemsTable).set(patch).where(eq(editorsItemsTable.id, id)).returning();
+    await notifyPanelUsers({ actorUser: req.user, section: "editors", kind: "editors_update", title: "Editor updated", body: `${row.title} was updated in Editors & Updates`, itemName: row.title, refType: "editors_item", refId: row.id, dedupeKey: `editors_update:${row.id}:${new Date(row.updatedAt).getTime()}` });
     res.json(toPublic2(row));
   } catch (err) {
     logger.error({ err }, "Failed to update editors item");
@@ -72591,12 +72616,78 @@ router8.delete("/:id", requireAdmin, async (req, res) => {
     deleteUploadFile(existing.apkUrl);
     deleteUploadFile(existing.iconUrl);
     deleteUploadFile(existing.videoUrl);
+    await notifyPanelUsers({ actorUser: req.user, section: "editors", kind: "editors_delete", title: "Editor removed", body: `${existing.title} was removed from Editors & Updates`, itemName: existing.title, refType: "editors_item", refId: id, dedupeKey: `editors_delete:${id}` });
     res.json({ ok: true });
   } catch (err) {
     logger.error({ err }, "Failed to delete editors item");
     res.status(500).json({ error: "Could not delete item" });
   }
 });
+// Panel notifications (fan-out inbox) — see panel-notifications schema above.
+// notifyPanelUsers: create one notification row per recipient for an event.
+// - recipientIds: explicit recipient user ids; when omitted, every user.
+// - the actor is NEVER notified; DB errors are logged, never thrown, so a
+//   notification failure can never break the main action.
+// - dedupeKey is a per-event base key; the recipient id is appended, so the
+//   UNIQUE(dedupe_key) constraint dedupes per (event, recipient).
+async function notifyPanelUsers({ actorUser, section, kind, title, body = "", itemName = "", refType = "", refId = null, dedupeKey, recipientIds }) {
+  try {
+    if (!dedupeKey || !section || !kind || !title) return;
+    let ids = Array.isArray(recipientIds) ? recipientIds : null;
+    if (!ids) {
+      const all = await db.select({ id: usersTable.id }).from(usersTable);
+      ids = all.map((u) => u.id);
+    }
+    const actorId = actorUser?.id;
+    const actorName = actorUser?.name || actorUser?.email || "";
+    const targets = [...new Set(ids.map(Number).filter((n) => Number.isSafeInteger(n) && n !== actorId))];
+    if (targets.length === 0) return;
+    for (const recipientId of targets) {
+      try {
+        await db.insert(panelNotificationsTable).values({
+          recipientUserId: recipientId,
+          actorUserId: actorId ?? null,
+          actorName,
+          section,
+          kind,
+          title,
+          body,
+          itemName,
+          refType,
+          refId: refId ?? null,
+          dedupeKey: `${dedupeKey}:${recipientId}`
+        }).onConflictDoNothing();
+      } catch (err) {
+        logger.warn({ err, kind, recipientId }, "Failed to insert panel notification");
+      }
+    }
+  } catch (err) {
+    logger.warn({ err, kind }, "Failed to fan out panel notifications");
+  }
+}
+async function ensurePanelNotifications() {
+  try {
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "panel_notifications" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "recipient_user_id" integer NOT NULL,
+          "actor_user_id" integer,
+          "actor_name" text DEFAULT '' NOT NULL,
+          "section" text NOT NULL,
+          "kind" text NOT NULL,
+          "title" text NOT NULL,
+          "body" text DEFAULT '' NOT NULL,
+          "item_name" text DEFAULT '' NOT NULL,
+          "ref_type" text DEFAULT '' NOT NULL,
+          "ref_id" integer,
+          "dedupe_key" text UNIQUE,
+          "is_read" boolean DEFAULT false NOT NULL,
+          "created_at" timestamp with time zone DEFAULT now() NOT NULL
+        )`);
+  } catch (err) {
+    logger.error({ err }, "Failed to ensure panel_notifications table");
+  }
+}
 async function ensureEditorsItems() {
   try {
     await db.execute(sql`
@@ -72684,6 +72775,7 @@ function makeSlotsRouter(table, label, moveTarget) {
         imageName: fileName(req.file || null),
         createdByUserId: user.id
       }).returning();
+      await notifyPanelUsers({ actorUser: user, section: label === "approved slots" ? "approved-slots" : "slots", kind: label === "approved slots" ? "approved_slot_upload" : "slot_upload", title: label === "approved slots" ? "New approved slot added" : "New slot added", body: `${row.title} was added to ${label}`, itemName: row.title, refType: label === "approved slots" ? "approved_slots_item" : "slots_item", refId: row.id, dedupeKey: `${label === "approved slots" ? "approved_slot_upload" : "slot_upload"}:${row.id}` });
       res.status(201).json(toPublicSlot(row));
     } catch (err) {
       logger.error({ err }, `Failed to create ${label} item`);
@@ -72704,6 +72796,7 @@ function makeSlotsRouter(table, label, moveTarget) {
       }
       await db.delete(table).where(eq(table.id, id));
       deleteUploadFile(existing.imageUrl);
+      await notifyPanelUsers({ actorUser: req.user, section: label === "approved slots" ? "approved-slots" : "slots", kind: label === "approved slots" ? "approved_slot_delete" : "slot_delete", title: label === "approved slots" ? "Approved slot removed" : "Slot removed", body: `${existing.title} was removed from ${label}`, itemName: existing.title, refType: label === "approved slots" ? "approved_slots_item" : "slots_item", refId: id, dedupeKey: `${label === "approved slots" ? "approved_slot_delete" : "slot_delete"}:${id}` });
       res.json({ ok: true });
     } catch (err) {
       logger.error({ err }, `Failed to delete ${label} item`);
@@ -72731,6 +72824,7 @@ function makeSlotsRouter(table, label, moveTarget) {
           createdByUserId: existing.createdByUserId
         }).returning();
         await db.delete(table).where(eq(table.id, id));
+        await notifyPanelUsers({ actorUser: req.user, section: "slots", kind: "slot_moved_to_approved", title: "Slot moved to Approved Slots", body: `${row.title} was moved from New Slots to Approved Slots`, itemName: row.title, refType: "approved_slots_item", refId: row.id, dedupeKey: `slot_moved_to_approved:${row.id}` });
         res.status(201).json(toPublicSlot(row));
       } catch (err) {
         logger.error({ err }, "Failed to move slot item");
@@ -72866,6 +72960,9 @@ var draftOrders_default = (() => {
         visibility,
         sharedUserIds: JSON.stringify(sharedUserIds)
       }).returning();
+      if (visibility === "everyone" || visibility === "selected") {
+        await notifyPanelUsers({ actorUser: user, section: "draft-orders", kind: "draft_order_shared", title: "Draft order shared", body: `Draft "${row.campaignName}" was shared with you`, itemName: row.campaignName, refType: "draft_order", refId: row.id, dedupeKey: `draft:${row.id}:${visibility}`, recipientIds: visibility === "everyone" ? void 0 : sharedUserIds });
+      }
       res.status(201).json(toPublicDraft(row));
     } catch (err) {
       logger.error({ err }, "Failed to create draft order");
@@ -72922,6 +73019,11 @@ var draftOrders_default = (() => {
         }
       }
       var [row] = await db.update(draftOrdersTable).set(set).where(eq(draftOrdersTable.id, id)).returning();
+      var newVisibility = set.visibility !== void 0 ? set.visibility : existing.visibility;
+      if (newVisibility !== existing.visibility && (newVisibility === "everyone" || newVisibility === "selected")) {
+        var newSharedIds = set.sharedUserIds !== void 0 ? parseSharedIds({ sharedUserIds: set.sharedUserIds }) : parseSharedIds(existing);
+        await notifyPanelUsers({ actorUser: user, section: "draft-orders", kind: "draft_order_shared", title: "Draft order shared", body: `Draft "${row.campaignName}" was shared with you`, itemName: row.campaignName, refType: "draft_order", refId: row.id, dedupeKey: `draft:${row.id}:visibility:${newVisibility}`, recipientIds: newVisibility === "everyone" ? void 0 : newSharedIds });
+      }
       res.json(toPublicDraft(row));
     } catch (err) {
       logger.error({ err }, "Failed to update draft order");
@@ -72970,6 +73072,69 @@ async function ensureDraftOrders() {
   }
 }
 
+// src/routes/notifications.ts
+// Panel notifications inbox: fan-out rows created by editors / slots /
+// draft-orders actions. A user only ever sees their own rows.
+var notifications_default = (() => {
+  var router = (0, import_express9.Router)();
+  function toPublicNotification(row) {
+    return {
+      id: row.id,
+      actorName: row.actorName || "",
+      section: row.section,
+      kind: row.kind,
+      title: row.title,
+      body: row.body || "",
+      itemName: row.itemName || "",
+      refType: row.refType || "",
+      refId: row.refId ?? null,
+      isRead: !!row.isRead,
+      createdAt: row.createdAt
+    };
+  }
+  router.get("/", requireAuth, async (req, res) => {
+    try {
+      const user = req.user;
+      const rows = await db.select().from(panelNotificationsTable).where(eq(panelNotificationsTable.recipientUserId, user.id)).orderBy(desc(panelNotificationsTable.createdAt), desc(panelNotificationsTable.id));
+      const unreadCount = rows.filter((r) => !r.isRead).length;
+      res.json({ notifications: rows.map(toPublicNotification), unreadCount });
+    } catch (err) {
+      logger.error({ err }, "Failed to list notifications");
+      res.status(500).json({ error: "Could not load notifications" });
+    }
+  });
+  router.post("/read-all", requireAuth, async (req, res) => {
+    try {
+      const user = req.user;
+      const updated = await db.update(panelNotificationsTable).set({ isRead: true }).where(and(eq(panelNotificationsTable.recipientUserId, user.id), eq(panelNotificationsTable.isRead, false))).returning({ id: panelNotificationsTable.id });
+      res.json({ ok: true, updatedCount: updated.length });
+    } catch (err) {
+      logger.error({ err }, "Failed to mark notifications read");
+      res.status(500).json({ error: "Could not mark notifications read" });
+    }
+  });
+  router.post("/:id/read", requireAuth, async (req, res) => {
+    try {
+      const user = req.user;
+      const id = Number(req.params.id);
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        res.status(404).json({ error: "Notification not found" });
+        return;
+      }
+      const [row] = await db.update(panelNotificationsTable).set({ isRead: true }).where(and(eq(panelNotificationsTable.id, id), eq(panelNotificationsTable.recipientUserId, user.id))).returning();
+      if (!row) {
+        res.status(404).json({ error: "Notification not found" });
+        return;
+      }
+      res.json(toPublicNotification(row));
+    } catch (err) {
+      logger.error({ err }, "Failed to mark notification read");
+      res.status(500).json({ error: "Could not mark notification read" });
+    }
+  });
+  return router;
+})();
+
 // src/routes/index.ts
 var router9 = (0, import_express9.Router)();
 router9.use(health_default);
@@ -72983,6 +73148,7 @@ router9.use("/editors", editors_default);
 router9.use("/slots-items", slotsItems_default);
 router9.use("/approved-slots", approvedSlots_default);
 router9.use("/draft-orders", draftOrders_default);
+router9.use("/notifications", notifications_default);
 var routes_default = router9;
 
 // src/app.ts
@@ -73061,6 +73227,7 @@ app_default.listen(port, async (err) => {
   await ensureSlotsItems();
   await ensureApprovedSlotsItems();
   await ensureDraftOrders();
+  await ensurePanelNotifications();
   startExecutor();
 });
 /*! Bundled license information:
