@@ -217,6 +217,28 @@ body {
 .gate-card h1 { margin: 16px 0 8px; font-size: 22px; }
 .gate-card p { color: var(--muted); font-size: 14px; line-height: 1.6; margin-bottom: 18px; }
 
+/* Media messages: size label + Download button, voice player, typing dots */
+.media-meta { display: flex; align-items: center; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
+.media-size { font-size: 11px; color: rgba(255,255,255,.65); background: rgba(0,0,0,.25); border-radius: 6px; padding: 2px 6px; }
+.msg-dl-btn { background: rgba(0,0,0,.3); border: 1px solid rgba(255,255,255,.25); color: #fff; border-radius: 8px; padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
+.msg-dl-btn:disabled { opacity: .7; }
+.msg-media-ph { background: rgba(0,0,0,.3); border-radius: 8px; padding: 18px 12px; text-align: center; font-size: 14px; line-height: 1.6; }
+.voice-player { display: flex; align-items: center; gap: 8px; min-width: 220px; }
+.voice-play { width: 36px; height: 36px; flex: 0 0 auto; border-radius: 50%; border: none; background: var(--accent); color: #fff; font-size: 15px; cursor: pointer; }
+.voice-track { flex: 1; height: 6px; background: rgba(255,255,255,.25); border-radius: 3px; cursor: pointer; min-width: 80px; }
+.voice-fill { height: 100%; width: 0%; background: #fff; border-radius: 3px; }
+.voice-time { font-size: 11px; color: rgba(255,255,255,.75); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.voice-player + .msg-audio { display: none; }
+.preview-sizes { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.size-row { display: flex; justify-content: space-between; align-items: center; font-size: 13px; color: var(--muted); background: var(--panel); border-radius: 8px; padding: 8px 10px; }
+.size-row strong { color: var(--text); font-variant-numeric: tabular-nums; }
+.tdots i { font-style: normal; animation: tdot-blink 1.2s infinite; }
+.tdots i:nth-child(2) { animation-delay: .2s; }
+.tdots i:nth-child(3) { animation-delay: .4s; }
+@keyframes tdot-blink { 0%, 100% { opacity: .2; } 50% { opacity: 1; } }
+.rec-dot.sm { width: 8px; height: 8px; display: inline-block; }
+.thread-typing { color: var(--accent2); }
+
 /* Voice recording bar (live seconds) + upload progress */
 .voice-rec-bar { display: flex; align-items: center; gap: 8px; background: #3a1114; border: 1px solid var(--red); border-radius: 12px; padding: 8px 10px; margin-bottom: 8px; font-size: 14px; }
 .rec-dot { width: 12px; height: 12px; border-radius: 50%; background: #ff3b30; flex: none; animation: rec-pulse 1s infinite; }

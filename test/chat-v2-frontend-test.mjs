@@ -278,6 +278,68 @@ check("no bell in V2: parent shell bell + wrapper overlay bar hidden from the if
 check("presence: hidden-for-1s stamps offline (no 60s linger)",
   js.includes("hiddenOfflineTimer") && js.includes("setTimeout(function () { if (document.hidden) sendOffline(); }, 1000)"));
 
+// (25) Fix round 2026-11-29: two-way call audio, media MB sizes/download,
+// voice .weba player, typing/recording indicators, 1s notification poll.
+check("calls: dedicated remote <audio> element (no-audio bug: none existed)",
+  html.includes('id="call-remote-audio"') && js.includes("call-remote-audio"));
+check("calls: ONE persistent remote MediaStream, tracks added (never srcObject overwritten per track)",
+  js.includes("remoteStream") && js.includes("new MediaStream()") && js.includes("remoteStream.addTrack") && js.includes("remoteStream.getVideoTracks"));
+check("calls: remote audio AND video play()ed on ontrack",
+  js.includes('ra.play()') && js.includes('rv.play()') && js.includes("ontrack"));
+check("calls: ICE candidates QUEUED until remote description is applied (early-candidate loss bug)",
+  js.includes("pendingIce") && js.includes("remoteDescReady") && js.includes("queueOrAddIce") && js.includes("flushPendingIce") &&
+  js.includes("addIceCandidate") && !/drainRemoteIce\(sig\) \{[^}]*addIceCandidate\(new RTCIceCandidate/.test(js));
+check("calls: caller sets remote description with .then() before draining queued ICE (async awaited)",
+  js.includes("setRemoteDescription(new RTCSessionDescription(sig.answer)).then") && js.includes("remoteDescReady = true"));
+check("calls: 'Connected' only on iceConnectionState connected/completed, never on signalling answered alone",
+  js.includes("oniceconnectionstatechange") && js.includes('st === "connected"') && js.includes('st === "completed"') &&
+  js.includes("Answered — connecting…"));
+check("calls: local video play()ed on both sides",
+  js.includes("lv.play()"));
+check("calls: endCall tears down remote stream + audio/video elements",
+  js.includes("remoteStream.getTracks()") && js.includes("ra.srcObject = null"));
+check("media: fmtMB helper + MB shown in upload progress (not just %)",
+  js.includes("fmtMB") && js.includes("MB / ") && js.includes("· ") && js.includes("setMediaProgress"));
+check("media: preview shows HD size and MP4/Standard size before sending",
+  html.includes('id="preview-size-hd"') && html.includes('id="preview-size-sd"') && html.includes('id="preview-sizes"') &&
+  js.includes("preview-size-hd") && js.includes("preview-size-sd"));
+check("media: SD photo is REALLY downscaled (canvas max 1280px JPEG 0.82) and its real size shown/sent",
+  js.includes("downscaleImage") && js.includes("1280") && js.includes("image/jpeg") && js.includes("0.82") && js.includes("sdBlob"));
+check("media: video SD honestly shows the same size (no browser transcoding, no faked number)",
+  js.includes("same — no transcode"));
+check("media: mediaSize sent with the message (upload size) and stored",
+  js.includes("mediaSize: up.size") && js.includes("mediaSize: up.size || fileToSend.size"));
+check("media: 15 MB limit surfaced with a clear error (not a silent fail)",
+  js.includes("CHATV2_MAX_UPLOAD") && js.includes("the limit is 15 MB") && js.includes("apiUploadLastError"));
+check("media: receiver Download button with size + fetch-with-progress in MB + blob playback",
+  js.includes("msg-dl-btn") && js.includes("downloadWithProgress") && js.includes("Downloading…") && js.includes("media-size") &&
+  js.includes("triggerBlobDownload") && js.includes("mediaBlobCache"));
+check("media: auto-download toggle in Settings (photos+voice ON, video OFF by default)",
+  html.includes('id="set-autodl-images"') && html.includes('id="set-autodl-videos"') && html.includes('id="set-autodl-audio"') &&
+  js.includes("autoDlEnabled") && js.includes("a4cv2:autodl") && js.includes('v.video === true') && js.includes('v.image !== false'));
+check("voice: MediaRecorder MIME prefers audio/mp4, then opus webm; file is .m4a/.weba, never .webm",
+  js.includes("pickVoiceMime") && js.includes("audio/mp4") && js.includes("audio/webm;codecs=opus") &&
+  js.includes('".m4a"') && js.includes('".weba"') && js.includes("pickVoiceMime()"));
+check("voice: proper player — play/pause button, seekable progress bar, current/total time",
+  js.includes("voice-player") && js.includes("voice-play") && js.includes("voice-track") && js.includes("voice-fill") && js.includes("voice-time") &&
+  js.includes("fmtDur") && css.includes(".voice-player") && css.includes(".voice-fill"));
+check("voice: legacy .webm voice notes fetch with ?audio=1 so the backend serves audio/webm",
+  js.includes("?audio=1"));
+check("voice: thread does not re-render mid-playback (audio/video playing guard)",
+  js.includes("el.paused") && js.includes("if (playing) return;"));
+check("typing: sender publishes typing/recording for the open conversation only",
+  js.includes("publishTyping") && js.includes('"/typing", { state: state }') && js.includes('publishTyping("typing")') && js.includes('publishTyping("recording")') && js.includes('publishTyping("none")'));
+check("typing: receiver polls typing on the 2s thread poll and renders into the existing #thread-typing div",
+  js.includes("pollTyping") && js.includes("thread-typing") && js.includes("is typing") && js.includes("is recording voice") && html.includes('id="thread-typing"'));
+check("typing: indicator clears on send, on 3s idle, and on leaving the thread",
+  js.includes("publishTypingIdle") && js.includes("3000") && js.includes("clearTypingIndicator"));
+check("typing: animated dots + pulsing mic dot styled",
+  css.includes(".tdots") && css.includes("tdot-blink") && css.includes(".rec-dot.sm"));
+check("notifications: inbox polled every 1s while foregrounded (was 5s)",
+  js.includes("NOTIF_POLL_MS = 1000") && js.includes("pollNotifsFast") && js.includes("setInterval(pollNotifsFast, NOTIF_POLL_MS)"));
+check("notifications: honest closed-app limit stated (FCM not configured, no 1s closed claim)",
+  js.includes("FCM-SETUP") && js.includes("NOT configured"));
+
 // ---------- live serve check (static server mimicking server.mjs file serving) ----------
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
 const server = http.createServer((req, res) => {
@@ -315,6 +377,9 @@ for (const f of ["chat-v2/app.js", "chat-v2/sw.js"]) {
   catch (e) { check(`syntax: ${f} parses`, false, String(e.message).slice(0, 120)); }
 }
 
+check("webrtc: two-peer call test exists (real signalling API + fake camera/mic, puppeteer-core)",
+  exists("test/chat-v2-webrtc-test.mjs") && read("test/chat-v2-webrtc-test.mjs").includes("queueSelfTest") && read("test/chat-v2-webrtc-test.mjs").includes("/api/chat-v2/calls"));
+
 console.log(`\n${pass} passed, ${fail} failed`);
-console.log("NOTE: no headless browser (chromium/playwright/jsdom) is installed in this VM, so the 360x800 / 390x844 mobile-viewport measurement was done by CSS audit (100dvh/100svh + safe-area-inset + no mobile max-width + viewport-fit=cover), not by rendered pixels. Re-measure on a real phone / emulator before calling layout final.");
+console.log("NOTE: no headless browser (chromium/playwright/jsdom) is installed in this VM, so the 360x800 / 390x844 mobile-viewport measurement was done by CSS audit (100dvh/100svh + safe-area-inset + no mobile max-width + viewport-fit=cover), not by rendered pixels. Re-measure on a real phone / emulator before calling layout final. Two-peer WebRTC media is covered separately by test/chat-v2-webrtc-test.mjs (headless Chrome under ~/.cache/puppeteer) — see its header for the VM ICE-transport limit.");
 process.exit(fail ? 1 : 0);

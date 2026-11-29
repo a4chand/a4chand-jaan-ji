@@ -73202,6 +73202,7 @@ var chatV2MessagesTable = pgTable("chat_v2_messages", {
   body: text("body").notNull().default(""),
   mediaType: text("media_type").notNull().default("text"),
   mediaUrl: text("media_url"),
+  mediaSize: integer("media_size"),
   viewOnce: boolean("view_once").notNull().default(false),
   durationSec: integer("duration_sec"),
   status: text("status").notNull().default("sent"),
@@ -73218,6 +73219,12 @@ var chatV2MessageReadsTable = pgTable("chat_v2_message_reads", {
   messageId: integer("message_id").notNull(),
   userId: integer("user_id").notNull(),
   readAt: timestamp("read_at", { withTimezone: true }).notNull().defaultNow()
+});
+var chatV2TypingTable = pgTable("chat_v2_typing", {
+  conversationId: integer("conversation_id").notNull(),
+  userId: integer("user_id").notNull(),
+  state: text("state").notNull().default("typing"),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
 });
 var chatV2StatusTable = pgTable("chat_v2_status", {
   id: serial("id").primaryKey(),
@@ -73323,6 +73330,7 @@ async function ensureChatV2() {
           "body" text DEFAULT '' NOT NULL,
           "media_type" text DEFAULT 'text' NOT NULL,
           "media_url" text,
+          "media_size" integer,
           "view_once" boolean DEFAULT false NOT NULL,
           "duration_sec" integer,
           "status" text DEFAULT 'sent' NOT NULL,
@@ -73335,6 +73343,18 @@ async function ensureChatV2() {
           "created_at" timestamp with time zone DEFAULT now() NOT NULL
         )`);
     await db.execute(sql`ALTER TABLE "chat_v2_messages" ADD COLUMN IF NOT EXISTS "viewed_once_by" jsonb DEFAULT '[]' NOT NULL`);
+    await db.execute(sql`ALTER TABLE "chat_v2_messages" ADD COLUMN IF NOT EXISTS "media_size" integer`);
+    // Typing / recording indicators (Chat V2): one live row per
+    // (conversation, user); readers ignore rows older than ~6s so a
+    // crashed tab's "typing..." clears by itself. No WebSocket.
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "chat_v2_typing" (
+          "conversation_id" integer NOT NULL,
+          "user_id" integer NOT NULL,
+          "state" text DEFAULT 'typing' NOT NULL,
+          "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+          PRIMARY KEY ("conversation_id", "user_id")
+        )`);
     await db.execute(sql`
         CREATE TABLE IF NOT EXISTS "chat_v2_message_reads" (
           "id" serial PRIMARY KEY NOT NULL,
@@ -73683,6 +73703,7 @@ async function chatV2ShapeMessages(rows, viewerId, memberIds) {
       body: m.body || "",
       mediaType: m.mediaType,
       mediaUrl: m.viewOnce && m.senderId !== viewerId ? (alreadyViewed ? null : m.mediaUrl || null) : m.mediaUrl || null,
+      mediaSize: (m.mediaSize ?? null) === null ? null : Number(m.mediaSize),
       viewOnce: !!m.viewOnce,
       viewedOnce: alreadyViewed,
       durationSec: m.durationSec ?? null,
@@ -73736,6 +73757,7 @@ async function chatV2SendMessage(conversation, sender, input) {
   const body = typeof input.body === "string" ? input.body.trim() : "";
   const mediaType = CHAT_V2_MEDIA_TYPES.includes(input.mediaType) ? input.mediaType : "text";
   const mediaUrl = typeof input.mediaUrl === "string" ? input.mediaUrl.trim() : null;
+  const mediaSize = Number.isSafeInteger(input.mediaSize) && input.mediaSize >= 0 ? input.mediaSize : (typeof input.mediaSize === "number" && input.mediaSize >= 0 ? Math.floor(input.mediaSize) : null);
   const viewOnce = input.viewOnce === true;
   const durationSec = Number.isSafeInteger(input.durationSec) ? input.durationSec : null;
   const replyTo = Number.isSafeInteger(input.replyTo) ? input.replyTo : null;
@@ -73758,6 +73780,7 @@ async function chatV2SendMessage(conversation, sender, input) {
     body,
     mediaType,
     mediaUrl: mediaUrl || null,
+    mediaSize,
     viewOnce,
     durationSec,
     status: "sent",
@@ -74140,6 +74163,60 @@ var chatV2_default = (() => {
       }
       logger.error({ err }, "Failed to send Chat V2 message");
       res.status(500).json({ error: "Could not send message" });
+    }
+  });
+  // ---------- typing / recording indicators (poll-based, no WebSocket) ----------
+  // POST /conversations/:id/typing {state:"typing"|"recording"|"none"} —
+  // the sender publishes its own live state for the OPEN conversation only.
+  // GET  /conversations/:id/typing -> {typing:[{userId,name,state,updatedAt}]}
+  // — other members' states, fresh (<6s) only, so a closed tab's
+  // "typing..." clears by itself. Members only: a non-member gets 403 and
+  // a state set in one conversation never leaks into another.
+  router.post("/conversations/:id/typing", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const convId = Number(req.params.id);
+      if (!Number.isSafeInteger(convId) || convId <= 0) { res.status(404).json({ error: "Conversation not found" }); return; }
+      const [conv] = await db.select().from(chatV2ConversationsTable).where(eq(chatV2ConversationsTable.id, convId));
+      if (!conv) { res.status(404).json({ error: "Conversation not found" }); return; }
+      const members = await chatV2ConversationMembers(convId);
+      if (!members.some((m) => m.userId === me.id)) { res.status(403).json({ error: "Not a member of this conversation" }); return; }
+      const state = typeof req.body?.state === "string" ? req.body.state.trim() : "";
+      if (state === "none" || state === "") {
+        await db.delete(chatV2TypingTable).where(and(eq(chatV2TypingTable.conversationId, convId), eq(chatV2TypingTable.userId, me.id)));
+        res.json({ ok: true, state: "none" });
+        return;
+      }
+      if (state !== "typing" && state !== "recording") { res.status(400).json({ error: "state must be typing, recording or none" }); return; }
+      const updated = await db.update(chatV2TypingTable).set({ state, updatedAt: new Date() }).where(and(eq(chatV2TypingTable.conversationId, convId), eq(chatV2TypingTable.userId, me.id))).returning();
+      if (!updated.length) {
+        await db.insert(chatV2TypingTable).values({ conversationId: convId, userId: me.id, state, updatedAt: new Date() }).onConflictDoNothing();
+      }
+      res.json({ ok: true, state });
+    } catch (err) {
+      logger.error({ err }, "Failed to set Chat V2 typing state");
+      res.status(500).json({ error: "Could not set typing state" });
+    }
+  });
+  router.get("/conversations/:id/typing", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const convId = Number(req.params.id);
+      if (!Number.isSafeInteger(convId) || convId <= 0) { res.status(404).json({ error: "Conversation not found" }); return; }
+      const [conv] = await db.select().from(chatV2ConversationsTable).where(eq(chatV2ConversationsTable.id, convId));
+      if (!conv) { res.status(404).json({ error: "Conversation not found" }); return; }
+      const members = await chatV2ConversationMembers(convId);
+      if (!members.some((m) => m.userId === me.id)) { res.status(403).json({ error: "Not a member of this conversation" }); return; }
+      const rows = await db.select().from(chatV2TypingTable).where(eq(chatV2TypingTable.conversationId, convId));
+      const freshCutoff = Date.now() - 6000;
+      const fresh = rows.filter((r) => r.userId !== me.id && r.updatedAt && new Date(r.updatedAt).getTime() >= freshCutoff);
+      const userIds = fresh.map((r) => r.userId);
+      const users = userIds.length ? await db.select().from(usersTable).where(inArray(usersTable.id, userIds)) : [];
+      const nameById = new Map(users.map((u) => [u.id, u.name]));
+      res.json({ typing: fresh.map((r) => ({ userId: r.userId, name: nameById.get(r.userId) || "", state: r.state, updatedAt: r.updatedAt })) });
+    } catch (err) {
+      logger.error({ err }, "Failed to load Chat V2 typing state");
+      res.status(500).json({ error: "Could not load typing state" });
     }
   });
   // POST /messages/reply — notification-bar Reply action. The APK's FCM
@@ -74862,6 +74939,11 @@ var chatV2_default = (() => {
   // server.mjs also serves /uploads/* statically, but the API route is the
   // contract — it works when the API runs standalone too.
   function chatV2MediaExt(mime, originalname) {
+    // Voice notes are audio/webm from MediaRecorder: they MUST NOT be
+    // stored as .webm — the .webm extension serves as video/webm and
+    // <audio> players on mobile then refuse to play them. Audio/webm is
+    // stored as .weba (audio MIME) even when the uploaded name ends .webm.
+    if (mime === "audio/webm") return ".weba";
     const ext = safeExt(originalname);
     if (ext) return ext;
     const map = { "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif", "video/mp4": ".mp4", "video/webm": ".webm", "video/quicktime": ".mov", "audio/webm": ".webm", "audio/mpeg": ".mp3", "audio/mp4": ".m4a", "audio/ogg": ".ogg", "audio/wav": ".wav", "application/pdf": ".pdf", "text/plain": ".txt" };
@@ -74895,7 +74977,7 @@ var chatV2_default = (() => {
       }
     });
   });
-  var CHAT_V2_MEDIA_MIME = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".wav": "audio/wav", ".pdf": "application/pdf", ".txt": "text/plain" };
+  var CHAT_V2_MEDIA_MIME = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif", ".mp4": "video/mp4", ".webm": "video/webm", ".weba": "audio/webm", ".mov": "video/quicktime", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".wav": "audio/wav", ".pdf": "application/pdf", ".txt": "text/plain" };
   // GET /media/:file — NO auth on purpose: <img>/<video>/<audio> tags in a
   // chat thread cannot send an Authorization header, so with requireAuth
   // every photo/video/voice/DP came back 401 and the other side saw only
@@ -74908,7 +74990,12 @@ var chatV2_default = (() => {
       if (!name || !/^[A-Za-z0-9._-]+$/.test(name)) { res.status(404).json({ error: "File not found" }); return; }
       const p = path.join(UPLOADS_DIR, "chat-v2", name);
       if (!fs.existsSync(p) || !fs.statSync(p).isFile()) { res.status(404).json({ error: "File not found" }); return; }
-      res.setHeader("Content-Type", CHAT_V2_MEDIA_MIME[path.extname(name).toLowerCase()] || "application/octet-stream");
+      // Backward compat: voice notes uploaded BEFORE the .weba fix were
+      // stored as .webm (served video/webm). ?audio=1 serves those legacy
+      // files as audio/webm so they play in an <audio> element.
+      const ext = path.extname(name).toLowerCase();
+      const mime = (ext === ".webm" && req.query.audio === "1") ? "audio/webm" : (CHAT_V2_MEDIA_MIME[ext] || "application/octet-stream");
+      res.setHeader("Content-Type", mime);
       res.setHeader("Cache-Control", "private, max-age=86400");
       fs.createReadStream(p).pipe(res);
     } catch (err) {

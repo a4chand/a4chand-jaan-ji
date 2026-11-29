@@ -197,7 +197,13 @@
       </select>
     </label>
   </div>
-  <!-- Upload progress: % sent + % left, shown while the file uploads. -->
+  <!-- Sizes BEFORE sending: HD = real file size; Standard = real downscaled
+       size for photos (max 1280px JPEG), same size for videos (no transcode). -->
+  <div id="preview-sizes" class="preview-sizes">
+    <div class="size-row"><span>HD — full quality</span><strong id="preview-size-hd">—</strong></div>
+    <div class="size-row"><span>MP4 / Standard — smaller</span><strong id="preview-size-sd">—</strong></div>
+  </div>
+  <!-- Upload progress: MB sent / MB total + %, shown while the file uploads. -->
   <div id="media-progress" class="media-progress hidden">
     <div class="media-progress-track"><div id="media-progress-bar" class="media-progress-bar"></div></div>
     <span id="media-progress-text">Uploading… 0%</span>
@@ -280,6 +286,11 @@
     <div class="avatar xl" id="call-avatar">?</div>
     <div class="call-name" id="call-name">—</div>
     <div class="call-state" id="call-state">Calling…</div>
+    <!-- Remote AUDIO has its own element: the old build had none — ontrack
+         only set a <video> srcObject and never called play(), so neither
+         side heard the other. Both remote tracks live in one persistent
+         MediaStream attached here and to the remote <video>. -->
+    <audio id="call-remote-audio" autoplay playsinline></audio>
     <video id="call-remote-video" autoplay playsinline class="hidden"></video>
     <video id="call-local-video" autoplay playsinline muted class="hidden"></video>
     <div class="call-btns">
@@ -313,6 +324,12 @@
       <input id="set-dp" type="file" accept="image/*" />
     </label>
     <p id="settings-note" class="hint"></p>
+    <div class="notify-explain">
+      <strong>Auto-download media</strong><br />
+      <label class="mini-toggle"><input id="set-autodl-images" type="checkbox" checked /> Auto-download photos</label>
+      <label class="mini-toggle"><input id="set-autodl-audio" type="checkbox" checked /> Auto-download voice messages</label>
+      <label class="mini-toggle"><input id="set-autodl-videos" type="checkbox" /> Auto-download videos (big files — off by default, tap Download instead)</label>
+    </div>
     <div class="notify-explain">
       <strong>Notifications</strong><br />
       <span class="ok">✓ When your net/data is ON, new messages, calls and channel posts arrive in your phone's notification bar — even if Chat V2 is closed.</span><br />

@@ -8,7 +8,9 @@
  *   POST /api/chat-v2/conversations {username}            -> 201 DM (200 existing); {type:"group",title,usernames,bio,dpUrl} -> 201
  *   GET  /api/chat-v2/conversations                       -> BARE ARRAY of shaped conversations
  *   GET  /api/chat-v2/conversations/:id/messages          -> {messages:[{id,conversationId,senderId,senderName,body,mediaType,mediaUrl,viewOnce,viewedOnce,durationSec,status:"sent"|"delivered"|"read",edited,editedAt,replyTo,createdAt}],hasMore}
- *   POST /api/chat-v2/conversations/:id/messages {body,mediaType?,mediaUrl?,viewOnce?,durationSec?,replyTo?} -> 201
+ *   POST /api/chat-v2/conversations/:id/messages {body,mediaType?,mediaUrl?,mediaSize?,viewOnce?,durationSec?,replyTo?} -> 201
+ *   POST /api/chat-v2/conversations/:id/typing {state:"typing"|"recording"|"none"} -> {ok,state}
+ *   GET  /api/chat-v2/conversations/:id/typing -> {typing:[{userId,name,state,updatedAt}]} (fresh <6s, other members only)
  *   POST /api/chat-v2/messages/reply {conversationId,notificationId?,body} -> 201
  *   PATCH /api/chat-v2/messages/:id {body}                (edit own, <=15 min)
  *   POST /api/chat-v2/messages/:id/delete {mode:"for-me"|"for-everyone"}
@@ -25,7 +27,7 @@
  *   GET  /api/chat-v2/calls/:id/signal -> {offer,answer,ice,status,ringing}
  *   POST /api/chat-v2/calls/:id/offer {sdp} (caller); POST .../answer {sdp} (callee)
  *   POST /api/chat-v2/calls/:id/ice {candidate}
- *   POST /api/chat-v2/upload (multipart file) -> 201 {url}; GET /api/chat-v2/media/:file
+ *   POST /api/chat-v2/upload (multipart file) -> 201 {url,filename,mimeType,size}; GET /api/chat-v2/media/:file (?audio=1 serves legacy .webm voice as audio/webm)
  *   POST /api/chat-v2/profile {name?,username?,dpUrl?} -> saved panel user (name IS username; dpUrl -> avatar_url)
  *   POST /api/chat-v2/presence/offline -> {ok,isOnline:false,lastSeen} (pagehide, keepalive)
  *   GET  /api/chat-v2/channels; GET /api/chat-v2/channels/:id/messages; POST /api/chat-v2/channels/:id/messages {body,...} (main admin only)
@@ -91,6 +93,17 @@
   }
   function uid() { return "l" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
   function initials(name) { return (name || "?").trim().charAt(0).toUpperCase(); }
+  // Bytes -> "12.5 MB" (1 decimal). Used everywhere a file size is shown:
+  // upload progress, preview HD/SD sizes, message size labels, downloads.
+  function fmtMB(bytes) {
+    if (bytes == null || isNaN(bytes) || bytes < 0) return "—";
+    return (bytes / 1048576).toFixed(1) + " MB";
+  }
+  function fmtDur(secs) {
+    secs = Math.max(0, Math.round(Number(secs) || 0));
+    return Math.floor(secs / 60) + ":" + pad(secs % 60);
+  }
+  var CHATV2_MAX_UPLOAD = 15 * 1024 * 1024; // backend multer limit (15 MB)
 
   // ---------- per-user local store: ONLY the net-off outbox ----------
   // Key includes the logged-in user id; a different owner wipes the old data.
@@ -138,7 +151,12 @@
   // Files never ride inside the JSON message body (100kb JSON cap + voice
   // messages with no mediaUrl at all used to 400). Returns null on failure.
   // XHR (not fetch) so the caller gets REAL upload progress: onProgress
-  // receives 0..1 (fraction sent) and the UI shows "% sent / % left".
+  // receives (loadedBytes, totalBytes) and the UI shows
+  // "X.X MB / Y.Y MB · Z%" — the old build passed only a 0..1 fraction and
+  // the UI showed "% sent / % left" with no MB anywhere. The last server
+  // error (e.g. "File too large" over the 15 MB limit) is kept on
+  // apiUpload.lastError so the sender sees WHY it failed.
+  var apiUploadLastError = null;
   function apiUpload(file, onProgress) {
     var token = getToken();
     if (!token) return Promise.resolve(null);
@@ -151,18 +169,66 @@
       xhr.withCredentials = true;
       if (xhr.upload && typeof onProgress === "function") {
         xhr.upload.onprogress = function (ev) {
-          if (ev.lengthComputable && ev.total > 0) onProgress(ev.loaded / ev.total);
+          if (ev.lengthComputable && ev.total > 0) onProgress(ev.loaded, ev.total);
         };
       }
       xhr.onload = function () {
         if (xhr.status === 401) { showGate(); resolve(null); return; }
         var j = null;
         try { j = JSON.parse(xhr.responseText || "null"); } catch (e) {}
-        resolve((j && j.url) ? j : null);
+        if (j && j.url) { apiUploadLastError = null; resolve(j); return; }
+        apiUploadLastError = (j && j.error) || ("Upload failed (" + xhr.status + ")");
+        resolve(null);
       };
-      xhr.onerror = function () { apiDown = true; setOfflineNote(); resolve(null); };
-      try { xhr.send(fd); } catch (e) { apiDown = true; setOfflineNote(); resolve(null); }
+      xhr.onerror = function () { apiDown = true; setOfflineNote(); apiUploadLastError = "Network error while uploading"; resolve(null); };
+      try { xhr.send(fd); } catch (e) { apiDown = true; setOfflineNote(); apiUploadLastError = "Network error while uploading"; resolve(null); }
     });
+  }
+  // Download WITH progress (receiver side): fetch + stream reader so the
+  // UI can show "X.X MB / Y.Y MB · Z%" while a photo/video downloads, then
+  // returns a Blob. Media GET is no-auth (capability URL), so no token.
+  function downloadWithProgress(url, onProgress) {
+    return fetch(url).then(function (res) {
+      if (!res.ok) throw new Error("Download failed (" + res.status + ")");
+      var total = Number(res.headers.get("content-length")) || 0;
+      if (!res.body || !res.body.getReader) return res.blob().then(function (b) { if (onProgress) onProgress(b.size, b.size); return b; });
+      var reader = res.body.getReader();
+      var chunks = [], loaded = 0;
+      var pump = function () {
+        return reader.read().then(function (r) {
+          if (r.done) return new Blob(chunks);
+          chunks.push(r.value); loaded += r.value.byteLength;
+          if (onProgress) onProgress(loaded, total);
+          return pump();
+        });
+      };
+      return pump();
+    });
+  }
+  function triggerBlobDownload(blob, filename) {
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url; a.download = filename || "download";
+    document.body.appendChild(a); a.click();
+    setTimeout(function () { document.body.removeChild(a); URL.revokeObjectURL(url); }, 4000);
+  }
+  // Auto-download media (Settings, per device, localStorage):
+  // images + voice ON by default (small, shown inline anyway),
+  // video OFF by default (big — tap Download instead, unless toggled on).
+  function autoDlGet() {
+    try { return JSON.parse(localStorage.getItem("a4cv2:autodl") || "{}"); } catch (e) { return {}; }
+  }
+  function autoDlEnabled(kind) {
+    var v = autoDlGet();
+    if (kind === "video") return v.video === true;
+    if (kind === "audio") return v.audio !== false;
+    return v.image !== false; // image default ON
+  }
+  function autoDlSet(kind, on) {
+    try {
+      var v = autoDlGet(); v[kind] = !!on;
+      localStorage.setItem("a4cv2:autodl", JSON.stringify(v));
+    } catch (e) {}
   }
   function setOfflineNote() { var n = $("backend-note"); if (n) n.classList.toggle("hidden", !apiDown); var d = $("net-dot"); if (d) d.classList.toggle("offline", !navigator.onLine || apiDown); }
   function showGate() { var g = $("login-gate"); if (g) g.classList.remove("hidden"); var m = $("main"); if (m) m.classList.add("hidden"); }
@@ -331,6 +397,7 @@
     if (isGroupConv(c)) { $("thread-presence").textContent = c.bio || (c.members ? c.members.length + " members" : "Group"); }
     else updatePresenceLine(c);
     fetchThread(c);
+    pollTyping(c);
     markRead(c);
     startPresencePoll(c);
     startThreadPoll(c);
@@ -385,15 +452,68 @@
     threadTimer = setInterval(function () {
       if (!state.openConv || String(state.openConv.id) !== String(c.id)) { stopThreadPoll(); return; }
       fetchThread(state.openConv);
+      pollTyping(state.openConv);
       pollIncomingCalls();
     }, THREAD_POLL_MS);
   }
   function stopThreadPoll() { if (threadTimer) clearInterval(threadTimer); threadTimer = null; }
+
+  // ---------- typing / recording indicators (poll-based, no WebSocket) ----------
+  // The sender publishes its own live state for the OPEN conversation only
+  // (POST .../typing {state}); the other side sees it on the same 2s
+  // thread poll, rendered into the existing #thread-typing div (WhatsApp-
+  // style animated dots / pulsing mic). It clears when they stop typing
+  // (3s idle), send the message, or close the thread — and the server
+  // drops states older than ~6s, so a crashed tab's indicator clears
+  // by itself. Recording takes priority in the label when both are set.
+  var typingLastSentAt = 0, typingLastState = "none", typingIdleTimer = null;
+  function publishTyping(state) {
+    var c = state.openConv; if (!c) return;
+    var now = Date.now();
+    if (state === typingLastState && state !== "none" && now - typingLastSentAt < 2000) return; // throttle re-sends to 1 per 2s
+    typingLastState = state; typingLastSentAt = now;
+    apiPost("/api/chat-v2/conversations/" + encodeURIComponent(c.id) + "/typing", { state: state });
+  }
+  function publishTypingIdle() {
+    if (typingIdleTimer) clearTimeout(typingIdleTimer);
+    typingIdleTimer = setTimeout(function () { publishTyping("none"); }, 3000);
+  }
+  function clearTypingIndicator() { var el = $("thread-typing"); if (el) { el.classList.add("hidden"); el.innerHTML = ""; } }
+  function pollTyping(c) {
+    api("/api/chat-v2/conversations/" + encodeURIComponent(c.id) + "/typing").then(function (j) {
+      if (!state.openConv || String(state.openConv.id) !== String(c.id)) return;
+      var el = $("thread-typing"); if (!el) return;
+      var list = (j && Array.isArray(j.typing)) ? j.typing : [];
+      if (!list.length) { el.classList.add("hidden"); el.innerHTML = ""; return; }
+      var parts = list.map(function (t) {
+        var name = esc(t.name || "Someone");
+        return t.state === "recording"
+          ? '🎙️ ' + name + ' is recording voice… <span class="rec-dot sm"></span>'
+          : name + ' is typing<span class="tdots"><i>.</i><i>.</i><i>.</i></span>';
+      });
+      el.innerHTML = parts.join(" · ");
+      el.classList.remove("hidden");
+    });
+  }
   function renderThread(c) {
-    var body = $("thread-body"); body.innerHTML = "";
+    var body = $("thread-body");
+    // Do NOT rebuild the thread while a voice note or video is playing:
+    // re-rendering would destroy the <audio>/<video> element mid-playback
+    // (and the downloaded blob URL with it). The next poll after playback
+    // ends re-renders normally, so new messages are at most one playback
+    // behind — not lost.
+    var playing = false;
+    body.querySelectorAll("audio, video").forEach(function (el) { if (!el.paused && !el.ended) playing = true; });
+    if (playing) return;
+    body.innerHTML = "";
     state.threadMessages.forEach(function (m) { body.appendChild(msgNode(c, m)); });
     body.scrollTop = body.scrollHeight;
   }
+  // Downloaded media blobs, keyed by message id: the thread re-renders on
+  // every 2s poll, so a downloaded video/photo must survive re-renders
+  // (otherwise the blob URL is lost and the video goes back to a
+  // placeholder). Auto-download is started at most once per message.
+  var mediaBlobCache = {}, autoDlStarted = {};
   // Ticks from server status ONLY: sent = single grey, delivered = double grey, read = double BLUE.
   function ticksHtml(m) {
     if (!m.mine && !(me && String(m.senderId) === String(me.id))) return "";
@@ -402,6 +522,12 @@
     if (s === "delivered") return ' <span class="ticks delivered">✓✓</span>';
     return ' <span class="ticks sent">✓</span>';
   }
+  function mediaSizeLabel(m) { return (m.mediaSize != null && !isNaN(Number(m.mediaSize))) ? '<span class="media-size">' + esc(fmtMB(Number(m.mediaSize))) + "</span>" : ""; }
+  function dlButtonHtml(m, label) {
+    var name = "";
+    try { name = decodeURIComponent(String(m.mediaUrl || "").split("/").pop() || "media"); } catch (e) { name = "media"; }
+    return '<button class="msg-dl-btn" type="button" data-dl="' + esc(m.mediaUrl || "") + '" data-name="' + esc(name) + '">' + esc(label || "⬇ Download") + "</button>";
+  }
   function msgNode(c, m) {
     var mine = me && String(m.senderId) === String(me.id);
     var d = document.createElement("div");
@@ -409,16 +535,147 @@
     var inner = "";
     var mt = m.mediaType || "text";
     if (m.deletedForAll || m.body === null) inner = '<span class="view-once">This message was deleted</span>';
-    else if (mt === "image" || mt === "photo") inner = (m.mediaUrl ? '<img class="msg-media" src="' + esc(m.mediaUrl) + '" alt="" />' : "🖼️ Photo") + (m.body ? "<br />" + esc(m.body) : "") + (m.viewOnce ? ' <span class="view-once">(view once)</span>' : "");
-    else if (mt === "video") inner = (m.mediaUrl ? '<video class="msg-media" src="' + esc(m.mediaUrl) + '" controls></video>' : "🎥 Video") + (m.body ? "<br />" + esc(m.body) : "") + (m.viewOnce ? ' <span class="view-once">(view once)</span>' : "");
-    else if (mt === "audio" || mt === "voice") inner = (m.mediaUrl ? '<audio class="msg-media msg-audio" src="' + esc(m.mediaUrl) + '" controls></audio>' : "🎙️ Voice message") + (m.durationSec ? " (" + m.durationSec + "s)" : "");
-    else if (mt === "document") inner = (m.mediaUrl ? '<a class="msg-doc" href="' + esc(m.mediaUrl) + '" download>📄 ' + esc(m.body || "Document") + "</a>" : "📄 " + esc(m.body || "Document"));
+    else if (mt === "image" || mt === "photo") {
+      if (m.mediaUrl) {
+        // Auto-download ON (default for photos): shown inline at once.
+        // OFF: a placeholder + Download button instead — nothing loads
+        // until the receiver taps it. A previously downloaded copy is
+        // re-shown from the blob cache (thread re-renders every 2s).
+        inner = (mediaBlobCache[m.id] || autoDlEnabled("image"))
+          ? '<img class="msg-media" src="' + esc(mediaBlobCache[m.id] || m.mediaUrl) + '" alt="" />'
+          : '<div class="msg-media-ph" data-kind="image">🖼️ Photo ' + mediaSizeLabel(m) + '<br /><span class="hint">Tap Download to load it</span></div>';
+        inner += '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "⬇ Download") + "</div>";
+      } else inner = "🖼️ Photo";
+      inner += (m.body ? "<br />" + esc(m.body) : "") + (m.viewOnce ? ' <span class="view-once">(view once)</span>' : "");
+    }
+    else if (mt === "video") {
+      if (m.mediaUrl) {
+        // Video NEVER plays straight off the server URL: the receiver
+        // downloads it first (progress in MB), then plays the local blob.
+        // Auto-download video is OFF by default — tap Download; ON in
+        // Settings starts the download as soon as the message renders.
+        // A previously downloaded copy plays from the blob cache.
+        inner = mediaBlobCache[m.id]
+          ? '<video class="msg-media" src="' + esc(mediaBlobCache[m.id]) + '" controls playsinline></video>'
+          : '<div class="msg-media-ph" data-kind="video">🎥 Video ' + mediaSizeLabel(m) + '<br /><span class="hint dl-status">Tap Download to load it</span></div>';
+        inner += '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "⬇ Download") + "</div>";
+      } else inner = "🎥 Video";
+      inner += (m.body ? "<br />" + esc(m.body) : "") + (m.viewOnce ? ' <span class="view-once">(view once)</span>' : "");
+    }
+    else if (mt === "audio" || mt === "voice") {
+      // Legacy voice notes stored as .webm are served as video/webm by
+      // default — ?audio=1 makes the backend serve them as audio/webm.
+      var audioUrl = m.mediaUrl || "";
+      if (audioUrl && /\.webm$/i.test(audioUrl)) audioUrl += "?audio=1";
+      // Proper voice player: play/pause button, seekable progress bar,
+      // current time + duration — not only bare <audio controls>.
+      inner = m.mediaUrl
+        ? '<div class="voice-player"><button class="voice-play" type="button" aria-label="Play voice message">▶</button>' +
+          '<div class="voice-track"><div class="voice-fill"></div></div>' +
+          '<span class="voice-time">' + esc(fmtDur(0) + " / " + fmtDur(m.durationSec || 0)) + "</span></div>" +
+          '<audio class="msg-media msg-audio" src="' + esc(audioUrl) + '" preload="metadata"></audio>' +
+          '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "⬇ Save") + "</div>"
+        : "🎙️ Voice message";
+      if (m.durationSec && !m.mediaUrl) inner += " (" + m.durationSec + "s)";
+    }
+    else if (mt === "document") inner = (m.mediaUrl ? '<a class="msg-doc" href="' + esc(m.mediaUrl) + '" download>📄 ' + esc(m.body || "Document") + "</a>" + mediaSizeLabel(m) : "📄 " + esc(m.body || "Document"));
     else inner = esc(m.body || "");
     if (!mine && m.senderName && isGroupConv(c)) inner = '<span class="msg-sender">' + esc(m.senderName) + "</span><br />" + inner;
     d.innerHTML = inner + (m.edited ? ' <span class="edited">(edited)</span>' : "") +
       '<span class="msg-time">' + esc(fmtTime(m.createdAt)) + ticksHtml(Object.assign({}, m, { mine: mine })) + "</span>";
+    wireMsgMedia(d, m);
     attachLongPress(d, c, m, mine);
     return d;
+  }
+  // Wire download buttons + voice player + video auto-download for one
+  // rendered message node.
+  function wireMsgMedia(node, m) {
+    var mt = m.mediaType || "text";
+    // --- voice player ---
+    var audio = node.querySelector("audio.msg-audio");
+    if (audio) {
+      var playBtn = node.querySelector(".voice-play");
+      var fill = node.querySelector(".voice-fill");
+      var track = node.querySelector(".voice-track");
+      var timeEl = node.querySelector(".voice-time");
+      var fmtVoiceTime = function () {
+        var cur = audio.currentTime || 0;
+        var tot = (audio.duration && isFinite(audio.duration)) ? audio.duration : (m.durationSec || 0);
+        if (timeEl) timeEl.textContent = fmtDur(cur) + " / " + fmtDur(tot);
+        if (fill && tot > 0) fill.style.width = Math.min(100, (cur / tot) * 100) + "%";
+      };
+      audio.addEventListener("loadedmetadata", fmtVoiceTime);
+      audio.addEventListener("timeupdate", fmtVoiceTime);
+      audio.addEventListener("ended", function () { if (playBtn) playBtn.textContent = "▶"; });
+      if (playBtn) playBtn.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        if (audio.paused) { var p = audio.play(); if (p && p.catch) p.catch(function () {}); playBtn.textContent = "⏸"; }
+        else { audio.pause(); playBtn.textContent = "▶"; }
+      });
+      if (track) track.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        var r = track.getBoundingClientRect();
+        var tot = (audio.duration && isFinite(audio.duration)) ? audio.duration : (m.durationSec || 0);
+        if (tot > 0) { audio.currentTime = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) * tot; fmtVoiceTime(); }
+      });
+    }
+    // --- download buttons (photo / video / voice): fetch WITH progress in
+    // MB, save a copy to the device, and swap the placeholder for the
+    // downloaded blob so a video only plays AFTER it is fully downloaded.
+    var startDownload = function (btn) {
+      var url = btn.getAttribute("data-dl");
+      var name = btn.getAttribute("data-name") || "media";
+      if (!url || btn.disabled) return Promise.resolve(null);
+      btn.disabled = true;
+      var orig = btn.textContent;
+      btn.textContent = "Downloading… 0%";
+      var total = (m.mediaSize != null) ? Number(m.mediaSize) : 0;
+      return downloadWithProgress(url, function (loaded, tot) {
+        var t = tot || total;
+        btn.textContent = t > 0
+          ? "Downloading… " + fmtMB(loaded) + " / " + fmtMB(t) + " · " + Math.round((loaded / t) * 100) + "%"
+          : "Downloading… " + fmtMB(loaded);
+        var st = node.querySelector(".dl-status");
+        if (st) st.textContent = btn.textContent;
+      }).then(function (blob) {
+        btn.disabled = false; btn.textContent = orig;
+        var st2 = node.querySelector(".dl-status");
+        if (st2) st2.textContent = "Downloaded ✓ — tap play";
+        var ph = node.querySelector(".msg-media-ph");
+        if (ph) {
+          var kind = ph.getAttribute("data-kind");
+          var blobUrl = URL.createObjectURL(blob);
+          mediaBlobCache[m.id] = blobUrl; // survives the 2s re-render
+          if (kind === "video") {
+            var v = document.createElement("video");
+            v.className = "msg-media"; v.src = blobUrl; v.controls = true; v.playsInline = true;
+            ph.parentNode.replaceChild(v, ph);
+          } else if (kind === "image") {
+            var im = document.createElement("img");
+            im.className = "msg-media"; im.src = blobUrl; im.alt = "";
+            ph.parentNode.replaceChild(im, ph);
+          }
+        }
+        triggerBlobDownload(blob, name);
+        return blob;
+      }).catch(function () {
+        btn.disabled = false; btn.textContent = orig;
+        var st3 = node.querySelector(".dl-status");
+        if (st3) st3.textContent = "Download failed — try again";
+        return null;
+      });
+    };
+    node.querySelectorAll("[data-dl]").forEach(function (btn) {
+      btn.addEventListener("click", function (ev) { ev.stopPropagation(); startDownload(btn); });
+    });
+    // Video auto-download (Settings ON): start the download as soon as
+    // the message renders, with MB progress in the placeholder — at most
+    // once per message (the thread re-renders every 2s).
+    if ((mt === "video") && m.mediaUrl && autoDlEnabled("video") && !mediaBlobCache[m.id] && !autoDlStarted[m.id]) {
+      autoDlStarted[m.id] = true;
+      var btn = node.querySelector("[data-dl]");
+      if (btn) startDownload(btn);
+    }
   }
   function attachLongPress(node, c, m, mine) {
     var timer = null;
@@ -529,6 +786,7 @@
     var inp = $("composer-input"); var text = inp.value.trim(); if (!text) return;
     inp.value = "";
     updateComposerToggle();
+    publishTyping("none"); // sent: the "typing..." indicator clears at once
     // Optimistic bubble (status "sent" = single grey tick) then re-fetch for the real tick.
     state.threadMessages.push({ id: "tmp-" + uid(), conversationId: c.id, senderId: me && me.id, senderName: me && me.name, body: text, mediaType: "text", status: "sent", createdAt: new Date().toISOString() });
     renderThread(c);
@@ -541,13 +799,32 @@
   }
 
   // ---------- polling: notifications (system only) + conversations (15s) ----------
+  // NOTIFICATION SPEED: the notification inbox is polled every 1s while
+  // the app is open/foregrounded (pollNotifsFast) — the old 5s pollAll
+  // meant a message could sit up to 5s before the phone's notification
+  // bar / in-app toast appeared. Honest limits: foreground = ~1s (this
+  // poll); background tab = ~1s while the page is alive, via the service
+  // worker; FULLY CLOSED app = only Firebase push (FCM) can wake the
+  // phone, and FCM is NOT configured (see FCM-SETUP.md) — no 1s claim
+  // there. The thread poll stays 2s (messages appear within ~2s).
+  var NOTIF_POLL_MS = 1000, notifTimer = null;
+  function mapPendingNotif(p) { return { id: "p" + (p.id || p.refId || uid()), title: p.title || "New message", body: p.body || "", actorName: p.actorName || "", createdAt: p.createdAt || Date.now(), section: p.section || "chat-v2", refType: p.refType || "", refId: p.refId || null }; }
+  function pollNotifsFast() {
+    if (!me || document.hidden) return; // backgrounded: SW path handles it
+    api("/api/notifications").then(function (j) {
+      if (j) { state.notifs = j.notifications || []; checkNewNotifs(state.notifs); }
+    });
+    api("/api/notifications/pending").then(function (j) {
+      if (j && Array.isArray(j.pending)) { checkNewNotifs(j.pending.map(mapPendingNotif)); }
+    });
+  }
   function pollAll() {
     if (!me) return;
     api("/api/notifications").then(function (j) {
       if (j) { state.notifs = j.notifications || []; checkNewNotifs(state.notifs); }
     });
     api("/api/notifications/pending").then(function (j) {
-      if (j && Array.isArray(j.pending)) { checkNewNotifs(j.pending.map(function (p) { return { id: "p" + (p.id || p.refId || uid()), title: p.title || "New message", body: p.body || "", actorName: p.actorName || "", createdAt: p.createdAt || Date.now(), section: p.section || "chat-v2", refType: p.refType || "", refId: p.refId || null }; })); }
+      if (j && Array.isArray(j.pending)) { checkNewNotifs(j.pending.map(mapPendingNotif)); }
     });
     refreshConversations();
     pollIncomingCalls();
@@ -622,8 +899,20 @@
   // ride POST /calls/:id/offer|answer|ice and GET /calls/:id/signal, and
   // the callee polls GET /calls/incoming. The old build POSTed the offer
   // to a route that did not exist and never polled for incoming calls.
-  var pc = null, localStream = null, activeCall = null, callTimer = null, signalTimer = null;
-  var appliedIce = 0, remoteDescSet = false, incomingShownId = null;
+  // CALL AUDIO FIX (2026-11-29): the old build had NO remote <audio>
+  // element at all (ontrack only set a <video> srcObject and never called
+  // play()), and drainRemoteIce() added ICE candidates BEFORE
+  // setRemoteDescription() had resolved on the caller, so candidates
+  // arriving early were silently lost and no media path ever formed even
+  // though signalling said "Connected". Now: ICE candidates are QUEUED
+  // until the remote description is actually applied, remote audio+video
+  // tracks go into ONE persistent remote MediaStream attached once to a
+  // dedicated <audio id="call-remote-audio"> and to the remote <video>
+  // (both play()ed), and "Connected" shows only when
+  // iceConnectionState is connected/completed — signalling "answered" is
+  // NOT media. Public STUN only (no TURN invented).
+  var pc = null, localStream = null, remoteStream = null, activeCall = null, callTimer = null, signalTimer = null;
+  var appliedIce = 0, remoteDescSet = false, remoteDescReady = false, pendingIce = [], incomingShownId = null;
   function renderCalls() {
     var list = $("call-list"); list.innerHTML = "";
     var calls = state.calls;
@@ -653,16 +942,76 @@
         apiPost("/api/chat-v2/calls/" + encodeURIComponent(activeCall.id) + "/ice", { candidate: ev.candidate });
       }
     };
-    peer.ontrack = function (ev) { var rv = $("call-remote-video"); rv.srcObject = ev.streams[0]; rv.classList.remove("hidden"); };
+    // "Connected" ONLY when ICE media is actually flowing — never on
+    // signalling "answered" alone (that only means the other side picked up).
+    peer.oniceconnectionstatechange = function () {
+      if (!activeCall) return;
+      var st = peer.iceConnectionState;
+      if (st === "connected" || st === "completed") {
+        activeCall.mediaConnected = true;
+        $("call-state").textContent = "Connected";
+      } else if (st === "disconnected" || st === "failed") {
+        $("call-state").textContent = "Reconnecting…";
+      } else if (st === "checking") {
+        $("call-state").textContent = "Connecting…";
+      }
+    };
+    peer.ontrack = function (ev) {
+      // ONE persistent remote stream: every remote track (audio AND video)
+      // is added to it; the stream is attached ONCE to the remote <audio>
+      // and the remote <video>, and both are play()ed. Never overwrite
+      // srcObject per track (that dropped the audio track).
+      if (!remoteStream) {
+        remoteStream = new MediaStream();
+        var ra0 = $("call-remote-audio");
+        if (ra0) ra0.srcObject = remoteStream;
+        var rv0 = $("call-remote-video");
+        if (rv0) rv0.srcObject = remoteStream;
+      }
+      var addTrack = function (t) {
+        if (!t || !remoteStream) return;
+        try {
+          if (!remoteStream.getTracks().some(function (x) { return x.id === t.id; })) remoteStream.addTrack(t);
+        } catch (e) {}
+      };
+      if (ev.track) addTrack(ev.track);
+      if (ev.streams && ev.streams[0]) ev.streams[0].getTracks().forEach(addTrack);
+      var ra = $("call-remote-audio");
+      if (ra) {
+        if (ra.srcObject !== remoteStream) ra.srcObject = remoteStream;
+        var pa = ra.play(); if (pa && pa.catch) pa.catch(function () {});
+      }
+      if (remoteStream.getVideoTracks().length) {
+        var rv = $("call-remote-video");
+        if (rv.srcObject !== remoteStream) rv.srcObject = remoteStream;
+        rv.classList.remove("hidden");
+        var pv = rv.play(); if (pv && pv.catch) pv.catch(function () {});
+      }
+    };
     return peer;
+  }
+  // ICE candidates arriving BEFORE the remote description is applied must
+  // be QUEUED, not added (addIceCandidate before setRemoteDescription
+  // resolves throws / silently drops them — that was the no-audio bug).
+  function queueOrAddIce(candidate) {
+    if (!pc || !candidate) return;
+    if (!remoteDescReady) {
+      var s = JSON.stringify(candidate);
+      if (!pendingIce.some(function (c) { return JSON.stringify(c) === s; })) pendingIce.push(candidate);
+      return;
+    }
+    try { pc.addIceCandidate(new RTCIceCandidate(candidate)); } catch (e) {}
+  }
+  function flushPendingIce() {
+    if (!pc || !remoteDescReady) return;
+    var q = pendingIce; pendingIce = [];
+    q.forEach(function (c) { try { pc.addIceCandidate(new RTCIceCandidate(c)); } catch (e) {} });
   }
   function drainRemoteIce(sig) {
     if (!pc || !sig || !Array.isArray(sig.ice)) return;
     for (var i = appliedIce; i < sig.ice.length; i++) {
       var item = sig.ice[i];
-      if (item && item.by !== (me && me.id) && item.candidate) {
-        try { pc.addIceCandidate(new RTCIceCandidate(item.candidate)); } catch (e) {}
-      }
+      if (item && item.by !== (me && me.id) && item.candidate) queueOrAddIce(item.candidate);
     }
     appliedIce = sig.ice.length;
   }
@@ -681,12 +1030,19 @@
       if (sig.status === "declined") { endCall(true); return; }
       if (sig.status === "missed" && (sig.endedAt || (sig.startedAt && Date.now() - new Date(sig.startedAt).getTime() > 60000))) { endCall(true); return; }
       if (activeCall.role === "caller" && sig.answer && !remoteDescSet && pc) {
-        remoteDescSet = true;
-        try { var p = pc.setRemoteDescription(new RTCSessionDescription(sig.answer)); if (p && p.catch) p.catch(function () {}); } catch (e) {}
+        remoteDescSet = true; // in-flight marker: never set the remote description twice
+        pc.setRemoteDescription(new RTCSessionDescription(sig.answer)).then(function () {
+          // ONLY now is the remote description really applied: drain the
+          // ICE candidates that arrived while we were waiting.
+          remoteDescReady = true;
+          flushPendingIce();
+        }).catch(function () { remoteDescSet = false; });
       }
       if (sig.status === "answered" && activeCall.role === "caller") {
         activeCall.answered = true;
-        $("call-state").textContent = "Connected";
+        // NOT "Connected": media is only connected when ICE says so
+        // (oniceconnectionstatechange). Until then this is just "picked up".
+        if (!activeCall.mediaConnected) $("call-state").textContent = "Answered — connecting…";
       }
       drainRemoteIce(sig);
     });
@@ -730,7 +1086,7 @@
     var conv = null;
     state.conversations.forEach(function (c) { if (String(c.id) === String(call.conversationId)) conv = c; });
     activeCall = { conv: conv || { id: call.conversationId }, kind: kind, started: Date.now(), id: call.id, answered: true, role: "callee" };
-    appliedIce = 0; remoteDescSet = false;
+    appliedIce = 0; remoteDescSet = false; remoteDescReady = false; pendingIce = []; remoteStream = null;
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.RTCPeerConnection) {
       showModal("Call", "<p>Calling is not supported in this browser.</p>", "OK");
       endCall(true); return;
@@ -738,22 +1094,23 @@
     navigator.mediaDevices.getUserMedia({ audio: true, video: kind === "video" }).then(function (stream) {
       if (!activeCall || activeCall.id !== call.id) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
       localStream = stream;
-      if (kind === "video") { var lv = $("call-local-video"); lv.srcObject = stream; lv.classList.remove("hidden"); }
+      if (kind === "video") { var lv = $("call-local-video"); lv.srcObject = stream; lv.classList.remove("hidden"); var plv = lv.play(); if (plv && plv.catch) plv.catch(function () {}); }
       pc = makeCallPc(kind);
       stream.getTracks().forEach(function (t) { pc.addTrack(t, stream); });
       return api("/api/chat-v2/calls/" + encodeURIComponent(call.id) + "/signal").then(function (sig) {
         if (!sig || !sig.offer || !activeCall) throw new Error("no offer");
         return pc.setRemoteDescription(new RTCSessionDescription(sig.offer)).then(function () {
+          remoteDescSet = true; remoteDescReady = true; flushPendingIce();
           return pc.createAnswer().then(function (answer) {
             return pc.setLocalDescription(answer).then(function () { return answer; });
           });
         });
       }).then(function (answer) {
         if (!activeCall) return;
-        remoteDescSet = true;
+        remoteDescSet = true; remoteDescReady = true;
         apiPost("/api/chat-v2/calls/" + encodeURIComponent(call.id) + "/answer", { sdp: answer.sdp, type: answer.type });
         apiPatch("/api/chat-v2/calls/" + encodeURIComponent(call.id), { status: "answered" });
-        $("call-state").textContent = "Connected";
+        if (!activeCall.mediaConnected) $("call-state").textContent = "Answered — connecting…";
         if (signalTimer) clearInterval(signalTimer);
         signalTimer = setInterval(pollSignal, 2000);
       });
@@ -772,14 +1129,14 @@
     $("call-remote-video").classList.add("hidden"); $("call-local-video").classList.add("hidden");
     var started = Date.now();
     activeCall = { conv: conv, kind: kind, started: started, id: null, answered: false, role: "caller" };
-    appliedIce = 0; remoteDescSet = false;
+    appliedIce = 0; remoteDescSet = false; remoteDescReady = false; pendingIce = []; remoteStream = null;
     // Invite via the backend with conversationId (not peer name).
     var invite = apiPost("/api/chat-v2/calls", { conversationId: conv.id, kind: kind }).then(function (j) { return j && (j.id || j.callId); });
     var media = (navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.RTCPeerConnection ?
       navigator.mediaDevices.getUserMedia({ audio: true, video: kind === "video" }) : Promise.reject(new Error("no media")))
       .then(function (stream) {
         localStream = stream;
-        if (kind === "video") { var lv = $("call-local-video"); lv.srcObject = stream; lv.classList.remove("hidden"); }
+        if (kind === "video") { var lv = $("call-local-video"); lv.srcObject = stream; lv.classList.remove("hidden"); var plv = lv.play(); if (plv && plv.catch) plv.catch(function () {}); }
         pc = makeCallPc(kind);
         stream.getTracks().forEach(function (t) { pc.addTrack(t, stream); });
         return pc.createOffer().then(function (offer) { return pc.setLocalDescription(offer).then(function () { return offer; }); });
@@ -804,6 +1161,12 @@
     if (signalTimer) clearInterval(signalTimer); signalTimer = null;
     if (pc) { try { pc.close(); } catch (e) {} pc = null; }
     if (localStream) { localStream.getTracks().forEach(function (t) { t.stop(); }); localStream = null; }
+    if (remoteStream) { remoteStream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} }); remoteStream = null; }
+    var ra = $("call-remote-audio");
+    if (ra) { try { ra.pause(); } catch (e) {} try { ra.srcObject = null; } catch (e) {} ra.removeAttribute("src"); }
+    var rv = $("call-remote-video");
+    if (rv) { try { rv.pause(); } catch (e) {} try { rv.srcObject = null; } catch (e) {} rv.classList.add("hidden"); }
+    pendingIce = []; remoteDescReady = false; remoteDescSet = false; appliedIce = 0;
     if (activeCall) {
       if (activeCall.id) apiPatch("/api/chat-v2/calls/" + encodeURIComponent(activeCall.id), { status: activeCall.answered ? "answered" : (missed ? "missed" : "declined") });
       activeCall = null;
@@ -906,9 +1269,10 @@
         r.readAsDataURL(f);
       } else {
         // Document / audio: upload the real file first, then send the URL.
+        if (f.size > CHATV2_MAX_UPLOAD) { showModal("Attach", "<p>This file is " + esc(fmtMB(f.size)) + " — the limit is 15 MB.</p>", "OK"); return; }
         apiUpload(f).then(function (up) {
-          if (!up) { showModal("Attach", "<p>Upload failed — check your connection and try again.</p>", "OK"); return; }
-          sendMessage(c, { body: f.name, mediaType: isAudio ? "audio" : "document", mediaUrl: up.url });
+          if (!up) { showModal("Attach", "<p>Upload failed — " + esc(apiUploadLastError || "check your connection and try again.") + "</p>", "OK"); return; }
+          sendMessage(c, { body: f.name, mediaType: isAudio ? "audio" : "document", mediaUrl: up.url, mediaSize: up.size || f.size });
         });
       }
       fi.value = "";
@@ -916,7 +1280,7 @@
     fi.click();
   }
   function openMediaPreview(file, kind, dataUrl) {
-    pendingMedia = { file: file, kind: kind, dataUrl: dataUrl };
+    pendingMedia = { file: file, kind: kind, dataUrl: dataUrl, hdSize: file.size, sdBlob: null, sdSize: null };
     var wrap = $("media-preview-wrap"); wrap.innerHTML = "";
     if (kind === "video") { var v = document.createElement("video"); v.src = dataUrl; v.controls = true; v.className = "media-preview"; wrap.appendChild(v); }
     else { var img = document.createElement("img"); img.src = dataUrl; img.className = "media-preview"; wrap.appendChild(img); }
@@ -924,42 +1288,105 @@
     $("preview-view-once").checked = false;
     $("preview-hd").checked = true;
     $("preview-quality").value = "hd";
+    // Sizes BEFORE sending: HD = the real file size. SD for images is the
+    // REAL downscaled size (canvas -> max 1280px JPEG 0.82, computed now);
+    // for videos there is no browser transcoding, so SD honestly shows the
+    // same size as HD — never a faked smaller number.
+    $("preview-size-hd").textContent = fmtMB(file.size);
+    if (kind === "image") {
+      $("preview-size-sd").textContent = "computing…";
+      downscaleImage(file, function (blob) {
+        if (!pendingMedia) return;
+        if (blob) { pendingMedia.sdBlob = blob; pendingMedia.sdSize = blob.size; $("preview-size-sd").textContent = fmtMB(blob.size); }
+        else $("preview-size-sd").textContent = fmtMB(file.size) + " (downscale failed)";
+      });
+    } else {
+      $("preview-size-sd").textContent = fmtMB(file.size) + " (same — no transcode)";
+    }
     showSheet($("media-preview-sheet"));
   }
-  function setMediaProgress(frac) {
+  // Downscale an image to max 1280px JPEG 0.82 — the REAL "Standard"
+  // version that is sent when SD is chosen (not just a label).
+  function downscaleImage(file, cb) {
+    try {
+      var img = new Image();
+      var url = URL.createObjectURL(file);
+      img.onload = function () {
+        try {
+          var max = 1280;
+          var scale = Math.min(1, max / Math.max(img.naturalWidth || 1, img.naturalHeight || 1));
+          var cw = Math.max(1, Math.round((img.naturalWidth || 1) * scale));
+          var ch = Math.max(1, Math.round((img.naturalHeight || 1) * scale));
+          var cv = document.createElement("canvas"); cv.width = cw; cv.height = ch;
+          cv.getContext("2d").drawImage(img, 0, 0, cw, ch);
+          URL.revokeObjectURL(url);
+          if (cv.toBlob) cv.toBlob(function (b) { cb(b); }, "image/jpeg", 0.82);
+          else cb(null);
+        } catch (e) { URL.revokeObjectURL(url); cb(null); }
+      };
+      img.onerror = function () { URL.revokeObjectURL(url); cb(null); };
+      img.src = url;
+    } catch (e) { cb(null); }
+  }
+  function setMediaProgress(frac, loaded, total) {
     var wrap = $("media-progress"); if (!wrap) return;
     wrap.classList.remove("hidden");
-    var pct = Math.round(frac * 100);
+    var pct = Math.round((frac || 0) * 100);
     $("media-progress-bar").style.width = pct + "%";
-    $("media-progress-text").textContent = "Uploading… " + pct + "% sent · " + (100 - pct) + "% left";
+    // "3.2 MB / 12.5 MB · 26%" — total size + progress in MB, not just %.
+    $("media-progress-text").textContent = (total > 0)
+      ? "Uploading… " + fmtMB(loaded) + " / " + fmtMB(total) + " · " + pct + "%"
+      : "Uploading… " + pct + "% sent · " + (100 - pct) + "% left";
   }
   function sendPendingMedia() {
     var c = state.openConv; if (!c || !pendingMedia) return;
+    var pm = pendingMedia;
     var trim = Number($("opt-trim").value || 0);
-    var quality = ($("preview-quality").value === "hd" && $("preview-hd").checked) ? "HD" : "lower pixels";
+    var useSd = ($("preview-quality").value !== "hd" || !$("preview-hd").checked);
     var caption = $("media-caption").value.trim();
-    var file = pendingMedia.file, kind = pendingMedia.kind;
+    var file = pm.file, kind = pm.kind;
     var viewOnce = $("preview-view-once").checked;
+    // SD + downscaled image ready: send the REAL smaller blob.
+    var fileToSend = (useSd && pm.sdBlob)
+      ? new File([pm.sdBlob], file.name.replace(/\.[^.]*$/, "") + "-sd.jpg", { type: "image/jpeg" })
+      : file;
     pendingMedia = null;
     hideSheets();
+    if (fileToSend.size > CHATV2_MAX_UPLOAD) {
+      showModal("Send media", "<p>This file is " + esc(fmtMB(fileToSend.size)) + " — the limit is 15 MB. Pick a smaller file or choose Standard quality for photos.</p>", "OK");
+      return;
+    }
     // Upload the real file first — the message stores only the returned URL.
-    // Progress bar shows % sent / % left while it uploads.
-    setMediaProgress(0);
+    // Progress bar shows MB sent / MB total + % while it uploads.
+    setMediaProgress(0, 0, fileToSend.size);
     $("media-send-btn").disabled = true;
-    apiUpload(file, setMediaProgress).then(function (up) {
+    apiUpload(fileToSend, function (loaded, total) { setMediaProgress(total > 0 ? loaded / total : 0, loaded, total); }).then(function (up) {
       $("media-send-btn").disabled = false;
       var wrap = $("media-progress"); if (wrap) wrap.classList.add("hidden");
-      if (!up) { showModal("Send media", "<p>Upload failed — check your connection and try again.</p>", "OK"); return; }
+      if (!up) { showModal("Send media", "<p>Upload failed — " + esc(apiUploadLastError || "check your connection and try again.") + "</p>", "OK"); return; }
       sendMessage(c, {
         body: caption || file.name,
         mediaType: kind,
         mediaUrl: up.url,
+        mediaSize: up.size || fileToSend.size,
         viewOnce: viewOnce,
         durationSec: trim || undefined
       });
     });
   }
-  // ---------- voice recording: inline bar with LIVE seconds ----------
+  // Voice MIME: prefer audio/mp4 (plays everywhere, incl. iOS), then
+  // audio/webm;codecs=opus, then the browser default. NEVER record as
+  // video/webm: a .webm file is served as video/webm and <audio> players
+  // on mobile refuse it (that was the voice-doesn't-play bug — the
+  // backend now also stores audio/webm uploads as .weba).
+  function pickVoiceMime() {
+    if (window.MediaRecorder && MediaRecorder.isTypeSupported) {
+      if (MediaRecorder.isTypeSupported("audio/mp4")) return "audio/mp4";
+      if (MediaRecorder.isTypeSupported("audio/webm;codecs=opus")) return "audio/webm;codecs=opus";
+      if (MediaRecorder.isTypeSupported("audio/webm")) return "audio/webm";
+    }
+    return "";
+  }
   // The old build hid recording behind a generic modal with no timer at
   // all — the user could not see that anything was recording. Now the
   // composer shows a red recording bar with elapsed seconds (0:00, 0:01…),
@@ -977,7 +1404,8 @@
     navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
       voiceStream = stream;
       voiceChunks = []; voiceStart = Date.now(); voiceCancelled = false;
-      mediaRecorder = new MediaRecorder(stream);
+      var recMime = pickVoiceMime();
+      mediaRecorder = recMime ? new MediaRecorder(stream, { mimeType: recMime }) : new MediaRecorder(stream);
       mediaRecorder.ondataavailable = function (e) { if (e.data.size) voiceChunks.push(e.data); };
       mediaRecorder.onstop = function () {
         stopVoiceTracks();
@@ -990,25 +1418,33 @@
         // with no mediaUrl is rejected by the server (400) — that is why
         // voice messages never arrived before.
         var blob = new Blob(voiceChunks, { type: mime });
-        var file = new File([blob], "voice-" + Date.now() + ".webm", { type: blob.type });
+        // Audio extension matches the MIME: .m4a for audio/mp4, .weba for
+        // audio/webm — never .webm (served as video/webm, unplayable).
+        var vext = mime.indexOf("audio/mp4") === 0 ? ".m4a" : (mime.indexOf("audio/webm") === 0 ? ".weba" : ".webm");
+        var file = new File([blob], "voice-" + Date.now() + vext, { type: blob.type });
+        if (file.size > CHATV2_MAX_UPLOAD) { hideVoiceBar(); showModal("Voice message", "<p>That recording is " + esc(fmtMB(file.size)) + " — over the 15 MB limit.</p>", "OK"); return; }
         $("voice-rec-status").textContent = "Uploading… 0%";
-        apiUpload(file, function (frac) {
-          $("voice-rec-status").textContent = "Uploading… " + Math.round(frac * 100) + "%";
+        apiUpload(file, function (loaded, total) {
+          $("voice-rec-status").textContent = total > 0
+            ? "Uploading… " + fmtMB(loaded) + " / " + fmtMB(total) + " · " + Math.round((loaded / total) * 100) + "%"
+            : "Uploading… " + Math.round((loaded / (file.size || 1)) * 100) + "%";
         }).then(function (up) {
           hideVoiceBar();
-          if (!up) { showModal("Voice message", "<p>Upload failed — the voice message was not sent.</p>", "OK"); return; }
-          sendMessage(c, { body: "", mediaType: "audio", mediaUrl: up.url, durationSec: secs });
+          if (!up) { showModal("Voice message", "<p>Upload failed — " + esc(apiUploadLastError || "the voice message was not sent.") + "</p>", "OK"); return; }
+          sendMessage(c, { body: "", mediaType: "audio", mediaUrl: up.url, mediaSize: up.size || file.size, durationSec: secs });
         });
       };
       mediaRecorder.start();
       $("btn-voice").classList.add("recording");
       showVoiceBar();
+      publishTyping("recording"); // the other side sees "recording voice..."
       $("voice-rec-time").textContent = "0:00";
       voiceTimer = setInterval(function () { $("voice-rec-time").textContent = fmtRecSecs(Date.now() - voiceStart); }, 250);
     }).catch(function () { showModal("Voice message", "<p>Microphone permission was denied.</p>", "OK"); });
   }
   function finishVoice(cancel) {
     voiceCancelled = !!cancel;
+    publishTyping("none"); // recording stopped: clear "recording voice..."
     if (mediaRecorder && mediaRecorder.state === "recording") { mediaRecorder.stop(); return; }
     if (cancel) { stopVoiceTracks(); hideVoiceBar(); }
   }
@@ -1117,9 +1553,17 @@
     $("set-username").value = (me && me.username) || "";
     $("set-banner").value = "";
     $("settings-note").textContent = "";
+    // Auto-download media (per device): photos + voice ON by default,
+    // video OFF by default (big files — tap Download instead).
+    var adlImg = $("set-autodl-images"); if (adlImg) adlImg.checked = autoDlEnabled("image");
+    var adlAud = $("set-autodl-audio"); if (adlAud) adlAud.checked = autoDlEnabled("audio");
+    var adlVid = $("set-autodl-videos"); if (adlVid) adlVid.checked = autoDlEnabled("video");
     showSheet($("settings-sheet"));
   }
   function saveSettings() {
+    var adlImg = $("set-autodl-images"); if (adlImg) autoDlSet("image", adlImg.checked);
+    var adlAud = $("set-autodl-audio"); if (adlAud) autoDlSet("audio", adlAud.checked);
+    var adlVid = $("set-autodl-videos"); if (adlVid) autoDlSet("video", adlVid.checked);
     var name = $("set-name").value.trim();
     var username = $("set-username").value.trim();
     var dpFile = $("set-dp").files && $("set-dp").files[0];
@@ -1254,12 +1698,17 @@
     $("contact-search-btn").addEventListener("click", searchUser);
     $("contact-search-input").addEventListener("keydown", function (e) { if (e.key === "Enter") searchUser(); });
     // Thread
-    $("thread-back").addEventListener("click", function () { state.openConv = null; stopThreadPoll(); if (presenceTimer) { clearInterval(presenceTimer); presenceTimer = null; } switchTab("chats"); renderChats(); });
+    $("thread-back").addEventListener("click", function () { publishTyping("none"); clearTypingIndicator(); state.openConv = null; stopThreadPoll(); if (presenceTimer) { clearInterval(presenceTimer); presenceTimer = null; } switchTab("chats"); renderChats(); });
     $("thread-peer").addEventListener("click", openRenameSheet);
     $("thread-avatar").addEventListener("click", openRenameSheet);
     $("btn-send").addEventListener("click", sendText);
     $("composer-input").addEventListener("keydown", function (e) { if (e.key === "Enter") sendText(); });
-    $("composer-input").addEventListener("input", updateComposerToggle);
+    $("composer-input").addEventListener("input", function () {
+      updateComposerToggle();
+      // Typing indicator: publish while there is text, clear when emptied.
+      if ($("composer-input").value.trim().length > 0) { publishTyping("typing"); publishTypingIdle(); }
+      else publishTyping("none");
+    });
     $("btn-emoji").addEventListener("click", function () { showSheet($("emoji-sheet")); });
     $("btn-attach").addEventListener("click", openAttach);
     $("btn-camera-send").addEventListener("click", function () { handleAttach("camera"); });
@@ -1323,7 +1772,7 @@
         if (hiddenOfflineTimer) clearTimeout(hiddenOfflineTimer);
         hiddenOfflineTimer = null;
         heartbeat();
-        flushOutbox(); pollAll();
+        flushOutbox(); pollAll(); pollNotifsFast();
       }
     });
     // Deep link: panel Channels entry opens /chat-v2/index.html?view=channels
@@ -1350,8 +1799,9 @@
         registerSW();
         watchParentChrome(); // hide the panel bell + wrapper buttons while V2 is open
         heartbeat(); // once on load
-        pollAll(); flushOutbox(); fetchCalls();
+        pollAll(); flushOutbox(); fetchCalls(); pollNotifsFast();
         setInterval(pollAll, POLL_MS);
+        setInterval(pollNotifsFast, NOTIF_POLL_MS); // 1s notification inbox poll (foreground)
         setInterval(heartbeat, HEARTBEAT_MS);
         // Incoming calls ring within ~2s (not only on the 5s list poll).
         setInterval(pollIncomingCalls, CALL_POLL_MS);

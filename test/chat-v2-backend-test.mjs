@@ -551,6 +551,65 @@ check("(z) restore name + clear DP 200", r.status === 200 && r.json?.dpUrl === n
 r = await req("GET", "/api/auth/me", u1.token);
 check("(z) restore: /api/auth/me avatarUrl cleared", r.status === 200 && r.json?.avatarUrl === null, `got ${r.status} ${r.text.slice(0, 160)}`);
 
+// ---------- (aa) mediaSize round-trip + voice .weba + 15 MB limit ----------
+r = await reqForm("/api/chat-v2/upload", u1.token, new Blob([pngBytes], { type: "image/png" }), "size-pic.png");
+check("(aa) upload returns size in bytes", r.status === 201 && r.json?.size === pngBytes.length, `got ${r.status} ${r.text.slice(0, 160)}`);
+const sizePicUrl = r.json?.url;
+if (r.json?.filename) uploadedFiles.push(r.json.filename);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/messages`, u1.token, { body: "sized pic", mediaType: "image", mediaUrl: sizePicUrl, mediaSize: pngBytes.length });
+check("(aa) send image with mediaSize 201", r.status === 201 && r.json?.mediaSize === pngBytes.length, `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("GET", `/api/chat-v2/conversations/${dmId}/messages`, admin.token);
+check("(aa) peer thread shows the same mediaSize", r.status === 200 && r.json?.messages?.some((m) => m.mediaUrl === sizePicUrl && m.mediaSize === pngBytes.length), `got ${JSON.stringify(r.json?.messages?.map((m) => m.mediaSize))}`);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/messages`, u1.token, { body: "plain text, no media" });
+check("(aa) text message has mediaSize null", r.status === 201 && r.json?.mediaSize === null, `got ${JSON.stringify(r.json)}`);
+r = await reqForm("/api/chat-v2/upload", u1.token, new Blob([Buffer.from("fake-opus-audio-bytes")], { type: "audio/webm" }), "voice.webm");
+check("(aa) voice upload (audio/webm, .webm name) stored as .weba, not .webm", r.status === 201 && typeof r.json?.filename === "string" && r.json.filename.endsWith(".weba"), `got ${r.status} ${r.text.slice(0, 160)}`);
+const webaUrl = r.json?.url;
+if (r.json?.filename) uploadedFiles.push(r.json.filename);
+r = await reqRaw(webaUrl, null);
+check("(aa) GET .weba voice note serves audio/webm (plays in <audio>)", r.status === 200 && (r.type || "").includes("audio/webm"), `got ${r.status} ${r.type}`);
+r = await reqForm("/api/chat-v2/upload", u1.token, new Blob([Buffer.from("fake-video-bytes")], { type: "video/webm" }), "clip.webm");
+check("(aa) real video/webm keeps .webm extension", r.status === 201 && typeof r.json?.filename === "string" && r.json.filename.endsWith(".webm"), `got ${r.status} ${r.text.slice(0, 160)}`);
+const legacyWebmUrl = r.json?.url;
+if (r.json?.filename) uploadedFiles.push(r.json.filename);
+r = await reqRaw(legacyWebmUrl, null);
+check("(aa) GET video .webm serves video/webm by default", r.status === 200 && (r.type || "").includes("video/webm"), `got ${r.status} ${r.type}`);
+r = await reqRaw(legacyWebmUrl + "?audio=1", null);
+check("(aa) GET legacy .webm with ?audio=1 serves audio/webm (old voice notes play)", r.status === 200 && (r.type || "").includes("audio/webm"), `got ${r.status} ${r.type}`);
+r = await reqForm("/api/chat-v2/upload", u1.token, new Blob([Buffer.alloc(15 * 1024 * 1024 + 1)], { type: "image/png" }), "huge.png");
+check("(aa) upload over 15 MB rejected 400", r.status === 400, `got ${r.status} ${r.text.slice(0, 120)}`);
+
+// ---------- (ab) typing / recording indicators ----------
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/typing`, u1.token, { state: "typing" });
+check("(ab) POST typing 200", r.status === 200 && r.json?.state === "typing", `got ${r.status} ${r.text.slice(0, 120)}`);
+r = await req("GET", `/api/chat-v2/conversations/${dmId}/typing`, admin.token);
+check("(ab) other member sees typing state + name", r.status === 200 && r.json?.typing?.some((t) => t.userId === u1.user.id && t.state === "typing" && t.name === "Test User 1"), `got ${r.status} ${r.text.slice(0, 200)}`);
+r = await req("GET", `/api/chat-v2/conversations/${dmId}/typing`, u1.token);
+check("(ab) sender does NOT see their own typing state", r.status === 200 && Array.isArray(r.json?.typing) && r.json.typing.length === 0, `got ${JSON.stringify(r.json)}`);
+r = await req("GET", `/api/chat-v2/conversations/${dmId}/typing`, u2.token);
+check("(ab) non-member GET typing: 403", r.status === 403, `got ${r.status}`);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/typing`, u2.token, { state: "typing" });
+check("(ab) non-member POST typing: 403", r.status === 403, `got ${r.status}`);
+r = await req("GET", `/api/chat-v2/conversations/${groupId}/typing`, admin.token);
+check("(ab) typing is scoped per conversation (other chat shows nothing)", r.status === 200 && Array.isArray(r.json?.typing) && r.json.typing.length === 0, `got ${JSON.stringify(r.json)}`);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/typing`, u1.token, { state: "recording" });
+check("(ab) POST recording 200", r.status === 200 && r.json?.state === "recording", `got ${r.status}`);
+r = await req("GET", `/api/chat-v2/conversations/${dmId}/typing`, admin.token);
+check("(ab) other member sees recording state", r.status === 200 && r.json?.typing?.some((t) => t.userId === u1.user.id && t.state === "recording"), `got ${JSON.stringify(r.json)}`);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/typing`, u1.token, { state: "shouting" });
+check("(ab) invalid typing state: 400", r.status === 400, `got ${r.status}`);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/typing`, u1.token, { state: "typing" });
+psql(DB, `UPDATE chat_v2_typing SET updated_at = now() - interval '30 seconds' WHERE conversation_id = ${dmId} AND user_id = ${u1.user.id}`);
+r = await req("GET", `/api/chat-v2/conversations/${dmId}/typing`, admin.token);
+check("(ab) stale typing (>6s, crashed tab) is hidden", r.status === 200 && Array.isArray(r.json?.typing) && r.json.typing.length === 0, `got ${JSON.stringify(r.json)}`);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/typing`, u1.token, { state: "typing" });
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/typing`, u1.token, { state: "none" });
+check("(ab) POST none clears the state", r.status === 200 && r.json?.state === "none", `got ${r.status}`);
+r = await req("GET", `/api/chat-v2/conversations/${dmId}/typing`, admin.token);
+check("(ab) typing cleared after none", r.status === 200 && r.json?.typing?.length === 0, `got ${JSON.stringify(r.json)}`);
+r = await req("POST", "/api/chat-v2/conversations/999999/typing", u1.token, { state: "typing" });
+check("(ab) POST typing to unknown conversation: 404", r.status === 404, `got ${r.status}`);
+
 // ---------- (l) FCM unconfigured: server logged it once, never threw ----------
 await new Promise((r) => setTimeout(r, 300));
 let log = "";
