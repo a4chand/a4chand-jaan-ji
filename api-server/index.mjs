@@ -72642,6 +72642,7 @@ async function notifyPanelUsers({ actorUser, section, kind, title, body = "", it
     const actorName = actorUser?.name || actorUser?.email || "";
     const targets = [...new Set(ids.map(Number).filter((n) => Number.isSafeInteger(n) && n !== actorId))];
     if (targets.length === 0) return;
+    const pushed = [];
     for (const recipientId of targets) {
       try {
         await db.insert(panelNotificationsTable).values({
@@ -72657,8 +72658,21 @@ async function notifyPanelUsers({ actorUser, section, kind, title, body = "", it
           refId: refId ?? null,
           dedupeKey: `${dedupeKey}:${recipientId}`
         }).onConflictDoNothing();
+        const [insertedRow] = await db.select({ id: panelNotificationsTable.id }).from(panelNotificationsTable).where(eq(panelNotificationsTable.dedupeKey, `${dedupeKey}:${recipientId}`)).limit(1);
+        if (insertedRow) pushed.push({ userId: recipientId, notificationId: insertedRow.id });
       } catch (err) {
         logger.warn({ err, kind, recipientId }, "Failed to insert panel notification");
+      }
+    }
+    // Chat V2 hardening (additive, never throws): every fan-out — chat,
+    // channel, call, and the existing panel editors/slots/draft events —
+    // also attempts an FCM/data push to OFFLINE recipients (no heartbeat).
+    // The rows above are the pending queue: without FCM/tokens they still
+    // surface when the app next opens. No route, handler or table changed.
+    if (pushed.length > 0) {
+      try {
+        await chatV2PushToUsers(pushed, { title, body, section, kind, refType, refId });
+      } catch {
       }
     }
   } catch (err) {
@@ -73135,6 +73149,1258 @@ var notifications_default = (() => {
   return router;
 })();
 
+// src/routes/chat-v2.ts
+// Chat V2 (fresh A-to-Z build, inside the A4CHAND panel repo) + Channels.
+// BACKEND ONLY: tables, /api/chat-v2/* and /api/channels endpoints.
+// Identity is the PANEL user (req.user via requireAuth). There is no
+// separate Chat V2 username: a user's Chat V2 "username" IS their panel
+// users.name field (documented on GET /me). User search is EXACT-username
+// only — no endpoint lists all users.
+// Notifications reuse notifyPanelUsers(): panel_notifications rows are the
+// pending queue — they surface on next app open even with no FCM. The same
+// fan-out also attempts an FCM/data push to OFFLINE recipients when
+// FCM_SERVICE_ACCOUNT_JSON is configured (see chatV2PushToUsers, called
+// from notifyPanelUsers). Push is best-effort and never throws.
+// Nothing in the existing panel routes, handlers or tables is changed by
+// this block. Per user instruction the panel itself must not change: there
+// is deliberately NO per-section badge endpoint for panel sections here —
+// only GET /api/chat-v2/unread (Chat V2's own unread counts).
+var chatV2ConversationsTable = pgTable("chat_v2_conversations", {
+  id: serial("id").primaryKey(),
+  type: text("type").notNull().default("dm"),
+  title: text("title"),
+  createdBy: integer("created_by"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+var chatV2ConversationMembersTable = pgTable("chat_v2_conversation_members", {
+  id: serial("id").primaryKey(),
+  conversationId: integer("conversation_id").notNull(),
+  userId: integer("user_id").notNull(),
+  role: text("role").notNull().default("member"),
+  joinedAt: timestamp("joined_at", { withTimezone: true }).notNull().defaultNow()
+});
+var chatV2MessagesTable = pgTable("chat_v2_messages", {
+  id: serial("id").primaryKey(),
+  conversationId: integer("conversation_id").notNull(),
+  senderId: integer("sender_id").notNull(),
+  body: text("body").notNull().default(""),
+  mediaType: text("media_type").notNull().default("text"),
+  mediaUrl: text("media_url"),
+  viewOnce: boolean("view_once").notNull().default(false),
+  durationSec: integer("duration_sec"),
+  status: text("status").notNull().default("sent"),
+  isDeletedForMe: jsonb("is_deleted_for_me").notNull(),
+  viewedOnceBy: jsonb("viewed_once_by").notNull(),
+  deletedForEveryone: boolean("deleted_for_everyone").notNull().default(false),
+  edited: boolean("edited").notNull().default(false),
+  editedAt: timestamp("edited_at", { withTimezone: true }),
+  replyTo: integer("reply_to"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+var chatV2MessageReadsTable = pgTable("chat_v2_message_reads", {
+  id: serial("id").primaryKey(),
+  messageId: integer("message_id").notNull(),
+  userId: integer("user_id").notNull(),
+  readAt: timestamp("read_at", { withTimezone: true }).notNull().defaultNow()
+});
+var chatV2StatusTable = pgTable("chat_v2_status", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id").notNull(),
+  mediaUrl: text("media_url"),
+  caption: text("caption").notNull().default(""),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+var chatV2CallsTable = pgTable("chat_v2_calls", {
+  id: serial("id").primaryKey(),
+  conversationId: integer("conversation_id"),
+  callerId: integer("caller_id").notNull(),
+  calleeId: integer("callee_id"),
+  kind: text("kind").notNull().default("audio"),
+  status: text("status").notNull().default("missed"),
+  startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
+  endedAt: timestamp("ended_at", { withTimezone: true })
+});
+var chatV2ChannelsTable = pgTable("chat_v2_channels", {
+  id: serial("id").primaryKey(),
+  name: text("name").notNull(),
+  createdBy: integer("created_by"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+var chatV2ChannelMessagesTable = pgTable("chat_v2_channel_messages", {
+  id: serial("id").primaryKey(),
+  channelId: integer("channel_id").notNull(),
+  senderId: integer("sender_id").notNull(),
+  body: text("body").notNull().default(""),
+  mediaType: text("media_type").notNull().default("text"),
+  mediaUrl: text("media_url"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+var chatV2FavoritesTable = pgTable("chat_v2_favorites", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id").notNull(),
+  conversationId: integer("conversation_id").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+var chatV2DevicesTable = pgTable("chat_v2_devices", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id").notNull(),
+  fcmToken: text("fcm_token").notNull().unique(),
+  platform: text("platform"),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+});
+var chatV2PresenceTable = pgTable("chat_v2_presence", {
+  userId: integer("user_id").primaryKey(),
+  lastSeen: timestamp("last_seen", { withTimezone: true }).notNull().defaultNow(),
+  isOnline: boolean("is_online").notNull().default(false)
+});
+async function ensureChatV2() {
+  try {
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "chat_v2_conversations" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "type" text DEFAULT 'dm' NOT NULL,
+          "title" text,
+          "created_by" integer,
+          "created_at" timestamp with time zone DEFAULT now() NOT NULL
+        )`);
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "chat_v2_conversation_members" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "conversation_id" integer NOT NULL,
+          "user_id" integer NOT NULL,
+          "role" text DEFAULT 'member' NOT NULL,
+          "joined_at" timestamp with time zone DEFAULT now() NOT NULL,
+          UNIQUE ("conversation_id", "user_id")
+        )`);
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "chat_v2_messages" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "conversation_id" integer NOT NULL,
+          "sender_id" integer NOT NULL,
+          "body" text DEFAULT '' NOT NULL,
+          "media_type" text DEFAULT 'text' NOT NULL,
+          "media_url" text,
+          "view_once" boolean DEFAULT false NOT NULL,
+          "duration_sec" integer,
+          "status" text DEFAULT 'sent' NOT NULL,
+          "is_deleted_for_me" jsonb DEFAULT '[]' NOT NULL,
+          "viewed_once_by" jsonb DEFAULT '[]' NOT NULL,
+          "deleted_for_everyone" boolean DEFAULT false NOT NULL,
+          "edited" boolean DEFAULT false NOT NULL,
+          "edited_at" timestamp with time zone,
+          "reply_to" integer,
+          "created_at" timestamp with time zone DEFAULT now() NOT NULL
+        )`);
+    await db.execute(sql`ALTER TABLE "chat_v2_messages" ADD COLUMN IF NOT EXISTS "viewed_once_by" jsonb DEFAULT '[]' NOT NULL`);
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "chat_v2_message_reads" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "message_id" integer NOT NULL,
+          "user_id" integer NOT NULL,
+          "read_at" timestamp with time zone DEFAULT now() NOT NULL,
+          UNIQUE ("message_id", "user_id")
+        )`);
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "chat_v2_status" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "user_id" integer NOT NULL,
+          "media_url" text,
+          "caption" text DEFAULT '' NOT NULL,
+          "expires_at" timestamp with time zone NOT NULL,
+          "created_at" timestamp with time zone DEFAULT now() NOT NULL
+        )`);
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "chat_v2_calls" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "conversation_id" integer,
+          "caller_id" integer NOT NULL,
+          "callee_id" integer,
+          "kind" text DEFAULT 'audio' NOT NULL,
+          "status" text DEFAULT 'missed' NOT NULL,
+          "started_at" timestamp with time zone DEFAULT now() NOT NULL,
+          "ended_at" timestamp with time zone
+        )`);
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "chat_v2_channels" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "name" text NOT NULL,
+          "created_by" integer,
+          "created_at" timestamp with time zone DEFAULT now() NOT NULL
+        )`);
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "chat_v2_channel_messages" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "channel_id" integer NOT NULL,
+          "sender_id" integer NOT NULL,
+          "body" text DEFAULT '' NOT NULL,
+          "media_type" text DEFAULT 'text' NOT NULL,
+          "media_url" text,
+          "created_at" timestamp with time zone DEFAULT now() NOT NULL
+        )`);
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "chat_v2_favorites" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "user_id" integer NOT NULL,
+          "conversation_id" integer NOT NULL,
+          "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+          UNIQUE ("user_id", "conversation_id")
+        )`);
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "chat_v2_devices" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "user_id" integer NOT NULL,
+          "fcm_token" text NOT NULL UNIQUE,
+          "platform" text,
+          "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+        )`);
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "chat_v2_presence" (
+          "user_id" integer PRIMARY KEY NOT NULL,
+          "last_seen" timestamp with time zone DEFAULT now() NOT NULL,
+          "is_online" boolean DEFAULT false NOT NULL
+        )`);
+    const [admin] = await db.select({ id: usersTable.id }).from(usersTable).where(eq(usersTable.email, MAIN_ADMIN_EMAIL)).limit(1);
+    const [existingChannel] = await db.select().from(chatV2ChannelsTable).where(eq(chatV2ChannelsTable.name, "A4CHAND Channel")).limit(1);
+    if (!existingChannel) {
+      await db.insert(chatV2ChannelsTable).values({ name: "A4CHAND Channel", createdBy: admin?.id ?? null });
+      logger.info("Seeded A4CHAND Channel");
+    }
+  } catch (err) {
+    logger.error({ err }, "Failed to ensure Chat V2 tables");
+  }
+}
+// ---------- FCM (optional, never throws) ----------
+// Wakes a fully-closed phone ONLY when FCM_SERVICE_ACCOUNT_JSON is set
+// (Railway variable on the PANEL service, whole service-account JSON) AND
+// firebase-admin is installed in the running image. Without either, this
+// logs once and returns: the notification rows + messages stay queued as
+// pending and surface when the app next opens / polls. No keys invented.
+var chatV2Fcm = { app: null, initTried: false, loggedNoConfig: false, loggedUnavailable: false };
+async function chatV2GetFcmApp() {
+  if (chatV2Fcm.app) return chatV2Fcm.app;
+  if (chatV2Fcm.initTried) return null;
+  chatV2Fcm.initTried = true;
+  const raw = process.env.FCM_SERVICE_ACCOUNT_JSON;
+  if (!raw) {
+    if (!chatV2Fcm.loggedNoConfig) {
+      chatV2Fcm.loggedNoConfig = true;
+      logger.info("Chat V2 FCM not configured (FCM_SERVICE_ACCOUNT_JSON unset); push skipped, pending queue is the delivery path");
+    }
+    return null;
+  }
+  try {
+    const mod = await import("firebase-admin");
+    const admin = mod.default || mod;
+    const creds = JSON.parse(raw);
+    chatV2Fcm.app = admin.initializeApp({ credential: admin.credential.cert(creds) }, "chat-v2");
+    logger.info("[fcm] Firebase Cloud Messaging sender ready (Chat V2)");
+    return chatV2Fcm.app;
+  } catch (err) {
+    if (!chatV2Fcm.loggedUnavailable) {
+      chatV2Fcm.loggedUnavailable = true;
+      logger.warn({ err }, "Chat V2 FCM unavailable (firebase-admin missing or bad service-account JSON); push skipped, pending queue is the delivery path");
+    }
+    return null;
+  }
+}
+async function chatV2IsUserOnline(userId) {
+  try {
+    const [row] = await db.select().from(chatV2PresenceTable).where(eq(chatV2PresenceTable.userId, userId)).limit(1);
+    if (!row || !row.lastSeen) return false;
+    return Date.now() - new Date(row.lastSeen).getTime() < 60000;
+  } catch {
+    return false;
+  }
+}
+// Best-effort FCM/data push, called from notifyPanelUsers() for EVERY fan-out
+// (chat 1:1/group/tag, channel post, call invite, and the existing panel
+// editors/slots/draft-orders events). Online recipients are skipped — the
+// app delivers to them live. Offline recipients with a stored token get a
+// data message; recipients with no token stay pending (their notification
+// row + message are already stored and surface on next open). Never throws.
+async function chatV2PushToUsers(targets, payload) {
+  try {
+    if (!Array.isArray(targets) || targets.length === 0) return;
+    const app = await chatV2GetFcmApp();
+    if (!app) return;
+    for (const t of targets) {
+      try {
+        const userId = Number(t.userId);
+        if (!Number.isSafeInteger(userId) || userId <= 0) continue;
+        if (await chatV2IsUserOnline(userId)) continue;
+        const devices = await db.select().from(chatV2DevicesTable).where(eq(chatV2DevicesTable.userId, userId));
+        const tokens = [...new Set(devices.map((d) => d.fcmToken).filter(Boolean))];
+        if (tokens.length === 0) continue;
+        const refId = String(payload.refId ?? "");
+        const data = {
+          title: String(payload.title || "A4CHAND"),
+          body: String(payload.body || ""),
+          section: String(payload.section || "chat-v2"),
+          kind: String(payload.kind || ""),
+          ref_type: String(payload.refType || ""),
+          ref_id: refId,
+          notification_id: String(t.notificationId ?? ""),
+          conversation_id: payload.refType === "chat_v2_conversation" ? refId : "",
+          channel_id: payload.refType === "chat_v2_channel" ? refId : "",
+          call_id: payload.refType === "chat_v2_call" ? refId : ""
+        };
+        await app.messaging().sendEachForMulticast({ tokens, data, android: { priority: "high" } });
+      } catch (err) {
+        logger.warn({ err, userId: t.userId }, "Chat V2 FCM push failed for user");
+      }
+    }
+  } catch (err) {
+    logger.warn({ err }, "Chat V2 FCM push failed");
+  }
+}
+// ---------- shared helpers ----------
+function chatV2HttpError(status, message) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
+function chatV2PublicUser(u) {
+  if (!u) return null;
+  return { id: u.id, username: u.name, name: u.name, email: u.email, role: u.role };
+}
+async function chatV2FindUserByUsernameExact(username) {
+  const q = String(username || "").trim().toLowerCase();
+  if (!q) return null;
+  const [byName] = await db.select().from(usersTable).where(sql`lower(${usersTable.name}) = ${q}`).limit(1);
+  if (byName) return byName;
+  const [byLocal] = await db.select().from(usersTable).where(sql`lower(split_part(${usersTable.email}, '@', 1)) = ${q}`).limit(1);
+  return byLocal || null;
+}
+function chatV2ParseMentions(body) {
+  const names = new Set();
+  for (const m of String(body || "").matchAll(/@([A-Za-z0-9._-]{1,64})/g)) names.add(m[1]);
+  return [...names];
+}
+async function chatV2ResolveMentions(body, memberIds, senderId) {
+  const tagged = [];
+  const text = String(body || "");
+  const lower = text.toLowerCase();
+  // Panel usernames are display names with spaces ("Test User 2"), so match
+  // "@<full member name>" first, then single-token @usernames as fallback.
+  const users = memberIds.length ? await db.select().from(usersTable).where(inArray(usersTable.id, memberIds)) : [];
+  for (const user of users) {
+    if (user.id === senderId) continue;
+    if (user.name && lower.includes(`@${user.name.toLowerCase()}`) && !tagged.includes(user.id)) tagged.push(user.id);
+  }
+  for (const name of chatV2ParseMentions(body)) {
+    const user = await chatV2FindUserByUsernameExact(name);
+    if (user && user.id !== senderId && memberIds.includes(user.id) && !tagged.includes(user.id)) tagged.push(user.id);
+  }
+  return tagged;
+}
+async function chatV2ConversationMembers(conversationId) {
+  return db.select().from(chatV2ConversationMembersTable).where(eq(chatV2ConversationMembersTable.conversationId, conversationId)).orderBy(asc(chatV2ConversationMembersTable.id));
+}
+async function chatV2FindDm(aId, bId) {
+  const mine = await db.select().from(chatV2ConversationMembersTable).where(eq(chatV2ConversationMembersTable.userId, aId));
+  const convIds = mine.map((m) => m.conversationId);
+  if (!convIds.length) return null;
+  const convs = await db.select().from(chatV2ConversationsTable).where(and(eq(chatV2ConversationsTable.type, "dm"), inArray(chatV2ConversationsTable.id, convIds)));
+  for (const conv of convs) {
+    const members = await chatV2ConversationMembers(conv.id);
+    const ids = members.map((m) => m.userId).sort((x, y) => x - y);
+    if (ids.length === 2 && ids[0] === Math.min(aId, bId) && ids[1] === Math.max(aId, bId)) return conv;
+  }
+  return null;
+}
+async function chatV2PresenceMap(userIds) {
+  const map = new Map();
+  const ids = [...new Set(userIds.filter((n) => Number.isSafeInteger(n)))];
+  if (!ids.length) return map;
+  const rows = await db.select().from(chatV2PresenceTable).where(inArray(chatV2PresenceTable.userId, ids));
+  for (const r of rows) {
+    const lastSeenMs = r.lastSeen ? new Date(r.lastSeen).getTime() : 0;
+    map.set(r.userId, { lastSeen: r.lastSeen || null, isOnline: lastSeenMs > 0 && Date.now() - lastSeenMs < 60000 });
+  }
+  return map;
+}
+async function chatV2UnreadCounts(userId) {
+  const counts = new Map();
+  const memberships = await db.select().from(chatV2ConversationMembersTable).where(eq(chatV2ConversationMembersTable.userId, userId));
+  const convIds = memberships.map((m) => m.conversationId);
+  if (!convIds.length) return counts;
+  const msgs = await db.select().from(chatV2MessagesTable).where(inArray(chatV2MessagesTable.conversationId, convIds));
+  if (!msgs.length) return counts;
+  const msgIds = msgs.map((m) => m.id);
+  const reads = await db.select().from(chatV2MessageReadsTable).where(and(eq(chatV2MessageReadsTable.userId, userId), inArray(chatV2MessageReadsTable.messageId, msgIds)));
+  const readIds = new Set(reads.map((r) => r.messageId));
+  for (const m of msgs) {
+    if (m.senderId === userId) continue;
+    if (m.deletedForEveryone) continue;
+    if (Array.isArray(m.isDeletedForMe) && m.isDeletedForMe.includes(userId)) continue;
+    if (readIds.has(m.id)) continue;
+    counts.set(m.conversationId, (counts.get(m.conversationId) || 0) + 1);
+  }
+  return counts;
+}
+// Ticks, computed per recipient: sent (single grey) when stored, delivered
+// (double grey) when a recipient is online (heartbeat < 60s), has fetched
+// the message (status persisted as 'delivered' on GET), or has read it,
+// read (double blue) when read rows exist for the recipient(s). Group: blue
+// only when ALL members (other than the sender) have read it.
+function chatV2ComputeStatus(msg, memberIds, readUserIds, onlineIds) {
+  const recipients = memberIds.filter((id) => id !== msg.senderId);
+  if (recipients.length === 0) return "sent";
+  const readCount = recipients.filter((id) => readUserIds.has(id)).length;
+  if (readCount === recipients.length) return "read";
+  if (msg.status === "delivered" || recipients.some((id) => readUserIds.has(id) || onlineIds.has(id))) return "delivered";
+  return "sent";
+}
+async function chatV2ShapeMessages(rows, viewerId, memberIds) {
+  if (!rows.length) return [];
+  const msgIds = rows.map((m) => m.id);
+  const senderIds = [...new Set(rows.map((m) => m.senderId))];
+  const senders = senderIds.length ? await db.select().from(usersTable).where(inArray(usersTable.id, senderIds)) : [];
+  const senderById = new Map(senders.map((u) => [u.id, u]));
+  const reads = await db.select().from(chatV2MessageReadsTable).where(inArray(chatV2MessageReadsTable.messageId, msgIds));
+  const readsByMsg = new Map();
+  for (const r of reads) {
+    if (!readsByMsg.has(r.messageId)) readsByMsg.set(r.messageId, new Set());
+    readsByMsg.get(r.messageId).add(r.userId);
+  }
+  const presence = await chatV2PresenceMap(memberIds);
+  const onlineIds = new Set(memberIds.filter((id) => presence.get(id)?.isOnline));
+  return rows.map((m) => {
+    const viewedOnceBy = Array.isArray(m.viewedOnceBy) ? m.viewedOnceBy : [];
+    const alreadyViewed = m.viewOnce && m.senderId !== viewerId && viewedOnceBy.includes(viewerId);
+    const sender = senderById.get(m.senderId);
+    return {
+      id: m.id,
+      conversationId: m.conversationId,
+      senderId: m.senderId,
+      senderName: sender?.name || "",
+      body: m.body || "",
+      mediaType: m.mediaType,
+      mediaUrl: m.viewOnce && m.senderId !== viewerId ? (alreadyViewed ? null : m.mediaUrl || null) : m.mediaUrl || null,
+      viewOnce: !!m.viewOnce,
+      viewedOnce: alreadyViewed,
+      durationSec: m.durationSec ?? null,
+      status: chatV2ComputeStatus(m, memberIds, readsByMsg.get(m.id) || new Set(), onlineIds),
+      edited: !!m.edited,
+      editedAt: m.editedAt || null,
+      replyTo: m.replyTo ?? null,
+      createdAt: m.createdAt
+    };
+  });
+}
+async function chatV2ShapeConversation(conv, me) {
+  const members = await chatV2ConversationMembers(conv.id);
+  const memberIds = members.map((m) => m.userId);
+  const users = memberIds.length ? await db.select().from(usersTable).where(inArray(usersTable.id, memberIds)) : [];
+  const userById = new Map(users.map((u) => [u.id, u]));
+  const [last] = await db.select().from(chatV2MessagesTable).where(and(eq(chatV2MessagesTable.conversationId, conv.id), eq(chatV2MessagesTable.deletedForEveryone, false))).orderBy(desc(chatV2MessagesTable.id)).limit(1);
+  const unread = await chatV2UnreadCounts(me.id);
+  const [fav] = await db.select().from(chatV2FavoritesTable).where(and(eq(chatV2FavoritesTable.userId, me.id), eq(chatV2FavoritesTable.conversationId, conv.id))).limit(1);
+  let peer = null;
+  if (conv.type === "dm") {
+    const peerId = memberIds.find((id) => id !== me.id);
+    const peerUser = peerId ? userById.get(peerId) : null;
+    const presence = peerId ? await chatV2PresenceMap([peerId]) : new Map();
+    const p = peerId ? presence.get(peerId) : null;
+    peer = peerUser ? { ...chatV2PublicUser(peerUser), lastSeen: p?.lastSeen || null, isOnline: !!p?.isOnline } : null;
+  }
+  return {
+    id: conv.id,
+    type: conv.type,
+    title: conv.title || null,
+    peer,
+    members: members.map((m) => ({ ...(chatV2PublicUser(userById.get(m.userId)) || { id: m.userId, username: "", name: "" }), role: m.role })),
+    lastMessage: last ? { id: last.id, body: last.body || "", mediaType: last.mediaType, senderId: last.senderId, senderName: userById.get(last.senderId)?.name || "", createdAt: last.createdAt } : null,
+    unreadCount: unread.get(conv.id) || 0,
+    isFavorite: !!fav,
+    createdAt: conv.createdAt
+  };
+}
+var CHAT_V2_MEDIA_TYPES = ["text", "image", "video", "audio", "voice", "gift", "location", "contact", "document"];
+var CHAT_V2_MEDIA_LABEL = { image: "Photo", video: "Video", audio: "Voice message", voice: "Voice message", gift: "Gift", location: "Location", contact: "Contact", document: "Document" };
+// Insert a message + fan out notifications (and, via notifyPanelUsers, an
+// FCM/data push attempt to offline recipients). @username tags narrow the
+// fan-out: when tagged members exist, ONLY they are notified.
+async function chatV2SendMessage(conversation, sender, input) {
+  const body = typeof input.body === "string" ? input.body.trim() : "";
+  const mediaType = CHAT_V2_MEDIA_TYPES.includes(input.mediaType) ? input.mediaType : "text";
+  const mediaUrl = typeof input.mediaUrl === "string" ? input.mediaUrl.trim() : null;
+  const viewOnce = input.viewOnce === true;
+  const durationSec = Number.isSafeInteger(input.durationSec) ? input.durationSec : null;
+  const replyTo = Number.isSafeInteger(input.replyTo) ? input.replyTo : null;
+  if (!body && !mediaUrl) throw chatV2HttpError(400, "Message body or media is required");
+  if (body.length > 4000) throw chatV2HttpError(400, "Message is too long");
+  if (replyTo) {
+    const [target] = await db.select().from(chatV2MessagesTable).where(and(eq(chatV2MessagesTable.id, replyTo), eq(chatV2MessagesTable.conversationId, conversation.id)));
+    if (!target) throw chatV2HttpError(400, "Reply target not found in this conversation");
+  }
+  const [row] = await db.insert(chatV2MessagesTable).values({
+    conversationId: conversation.id,
+    senderId: sender.id,
+    body,
+    mediaType,
+    mediaUrl: mediaUrl || null,
+    viewOnce,
+    durationSec,
+    status: "sent",
+    isDeletedForMe: [],
+    viewedOnceBy: [],
+    deletedForEveryone: false,
+    edited: false,
+    editedAt: null,
+    replyTo
+  }).returning();
+  const members = await chatV2ConversationMembers(conversation.id);
+  const memberIds = members.map((m) => m.userId);
+  const tagged = await chatV2ResolveMentions(body, memberIds, sender.id);
+  const recipients = tagged.length > 0 ? tagged : memberIds.filter((id) => id !== sender.id);
+  const preview = body ? body.slice(0, 200) : CHAT_V2_MEDIA_LABEL[mediaType] || "Message";
+  await notifyPanelUsers({
+    actorUser: sender,
+    section: "chat-v2",
+    kind: "chat_v2_message",
+    title: sender.name,
+    body: preview,
+    itemName: conversation.type === "group" ? conversation.title || "Group" : sender.name,
+    refType: "chat_v2_conversation",
+    refId: conversation.id,
+    dedupeKey: `chat_v2_msg:${row.id}`,
+    recipientIds: recipients
+  });
+  return row;
+}
+function chatV2ShapeCall(row, viewerId) {
+  const ageMs = Date.now() - new Date(row.startedAt).getTime();
+  return {
+    id: row.id,
+    conversationId: row.conversationId ?? null,
+    callerId: row.callerId,
+    calleeId: row.calleeId ?? null,
+    kind: row.kind,
+    status: row.status,
+    ringing: row.status === "missed" && !row.endedAt && ageMs >= 0 && ageMs < 60000,
+    startedAt: row.startedAt,
+    endedAt: row.endedAt || null
+  };
+}
+// ---------- channel handlers (shared by /api/chat-v2/channels/* and /api/channels/*) ----------
+async function chatV2ListChannels(_req, res) {
+  try {
+    const rows = await db.select().from(chatV2ChannelsTable).orderBy(asc(chatV2ChannelsTable.id));
+    res.json(rows.map((r) => ({ id: r.id, name: r.name, createdBy: r.createdBy ?? null, createdAt: r.createdAt })));
+  } catch (err) {
+    logger.error({ err }, "Failed to list Chat V2 channels");
+    res.status(500).json({ error: "Could not load channels" });
+  }
+}
+async function chatV2GetChannelMessages(req, res) {
+  try {
+    const channelId = Number(req.params.id);
+    if (!Number.isSafeInteger(channelId) || channelId <= 0) {
+      res.status(404).json({ error: "Channel not found" });
+      return;
+    }
+    const [channel] = await db.select().from(chatV2ChannelsTable).where(eq(chatV2ChannelsTable.id, channelId));
+    if (!channel) {
+      res.status(404).json({ error: "Channel not found" });
+      return;
+    }
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
+    const before = Number(req.query.before);
+    let rows = await db.select().from(chatV2ChannelMessagesTable).where(eq(chatV2ChannelMessagesTable.channelId, channelId)).orderBy(desc(chatV2ChannelMessagesTable.id)).limit(limit + 1);
+    if (Number.isSafeInteger(before) && before > 0) rows = rows.filter((r) => r.id < before);
+    const hasMore = rows.length > limit;
+    const page = rows.slice(0, limit).reverse();
+    const senderIds = [...new Set(page.map((m) => m.senderId))];
+    const senders = senderIds.length ? await db.select().from(usersTable).where(inArray(usersTable.id, senderIds)) : [];
+    const senderById = new Map(senders.map((u) => [u.id, u]));
+    res.json({
+      channel: { id: channel.id, name: channel.name },
+      messages: page.map((m) => ({ id: m.id, channelId: m.channelId, senderId: m.senderId, senderName: senderById.get(m.senderId)?.name || "", body: m.body || "", mediaType: m.mediaType, mediaUrl: m.mediaUrl || null, createdAt: m.createdAt })),
+      hasMore
+    });
+  } catch (err) {
+    logger.error({ err }, "Failed to list channel messages");
+    res.status(500).json({ error: "Could not load channel messages" });
+  }
+}
+async function chatV2PostChannelMessage(req, res) {
+  try {
+    const channelId = Number(req.params.id);
+    if (!Number.isSafeInteger(channelId) || channelId <= 0) {
+      res.status(404).json({ error: "Channel not found" });
+      return;
+    }
+    const [channel] = await db.select().from(chatV2ChannelsTable).where(eq(chatV2ChannelsTable.id, channelId));
+    if (!channel) {
+      res.status(404).json({ error: "Channel not found" });
+      return;
+    }
+    const user = req.user;
+    const body = typeof req.body?.body === "string" ? req.body.body.trim() : "";
+    const mediaType = CHAT_V2_MEDIA_TYPES.includes(req.body?.mediaType) ? req.body.mediaType : "text";
+    const mediaUrl = typeof req.body?.mediaUrl === "string" ? req.body.mediaUrl.trim() : null;
+    if (!body && !mediaUrl) {
+      res.status(400).json({ error: "Message body or media is required" });
+      return;
+    }
+    if (body.length > 4000) {
+      res.status(400).json({ error: "Message is too long" });
+      return;
+    }
+    const [row] = await db.insert(chatV2ChannelMessagesTable).values({ channelId, senderId: user.id, body, mediaType, mediaUrl: mediaUrl || null }).returning();
+    const preview = body ? body.slice(0, 200) : CHAT_V2_MEDIA_LABEL[mediaType] || "Message";
+    await notifyPanelUsers({
+      actorUser: user,
+      section: "channels",
+      kind: "channel_post",
+      title: channel.name,
+      body: preview,
+      itemName: channel.name,
+      refType: "chat_v2_channel",
+      refId: channel.id,
+      dedupeKey: `channel_post:${row.id}`
+    });
+    res.status(201).json({ id: row.id, channelId: row.channelId, senderId: row.senderId, senderName: user.name, body: row.body, mediaType: row.mediaType, mediaUrl: row.mediaUrl || null, createdAt: row.createdAt });
+  } catch (err) {
+    logger.error({ err }, "Failed to post channel message");
+    res.status(500).json({ error: "Could not post channel message" });
+  }
+}
+async function chatV2DeleteChannelMessage(req, res) {
+  try {
+    const channelId = Number(req.params.id);
+    const mid = Number(req.params.mid);
+    if (!Number.isSafeInteger(channelId) || channelId <= 0 || !Number.isSafeInteger(mid) || mid <= 0) {
+      res.status(404).json({ error: "Message not found" });
+      return;
+    }
+    const [existing] = await db.select().from(chatV2ChannelMessagesTable).where(and(eq(chatV2ChannelMessagesTable.id, mid), eq(chatV2ChannelMessagesTable.channelId, channelId)));
+    if (!existing) {
+      res.status(404).json({ error: "Message not found" });
+      return;
+    }
+    await db.delete(chatV2ChannelMessagesTable).where(eq(chatV2ChannelMessagesTable.id, mid));
+    res.json({ ok: true });
+  } catch (err) {
+    logger.error({ err }, "Failed to delete channel message");
+    res.status(500).json({ error: "Could not delete channel message" });
+  }
+}
+// ---------- /api/chat-v2 router ----------
+var chatV2_default = (() => {
+  var router = (0, import_express9.Router)();
+  // GET /me — own panel user. NOTE: Chat V2 has no separate username: the
+  // "username" other users search for is this panel users.name field.
+  router.get("/me", requireAuth, async (req, res) => {
+    const u = req.user;
+    res.json({ ...chatV2PublicUser(u), isMainAdmin: isMainAdminUser(u), usernameIsPanelName: true });
+  });
+  // GET /search?username= — EXACT username only (users.name, or the email
+  // local-part before '@', case-insensitive). At most ONE match; unknown or
+  // partial names return {user:null}. No endpoint lists users.
+  router.get("/search", requireAuth, async (req, res) => {
+    try {
+      const username = typeof req.query.username === "string" ? req.query.username.trim() : "";
+      if (!username) {
+        res.status(400).json({ error: "username query is required" });
+        return;
+      }
+      const found = await chatV2FindUserByUsernameExact(username);
+      res.json({ user: found ? { id: found.id, username: found.name, name: found.name } : null });
+    } catch (err) {
+      logger.error({ err }, "Chat V2 search failed");
+      res.status(500).json({ error: "Search failed" });
+    }
+  });
+  // POST /conversations — DM by {username}, or group by
+  // {type:"group", title, usernames:[...]}. Returns the existing DM when one
+  // already exists for the pair (no duplicate DMs).
+  router.post("/conversations", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const type = req.body?.type === "group" ? "group" : "dm";
+      if (type === "dm") {
+        const username = typeof req.body?.username === "string" ? req.body.username.trim() : "";
+        if (!username) {
+          res.status(400).json({ error: "username is required" });
+          return;
+        }
+        const peer = await chatV2FindUserByUsernameExact(username);
+        if (!peer) {
+          res.status(404).json({ error: "User not found" });
+          return;
+        }
+        if (peer.id === me.id) {
+          res.status(400).json({ error: "Cannot start a conversation with yourself" });
+          return;
+        }
+        const existing = await chatV2FindDm(me.id, peer.id);
+        if (existing) {
+          res.json(await chatV2ShapeConversation(existing, me));
+          return;
+        }
+        const [conv] = await db.insert(chatV2ConversationsTable).values({ type: "dm", title: null, createdBy: me.id }).returning();
+        await db.insert(chatV2ConversationMembersTable).values([
+          { conversationId: conv.id, userId: me.id, role: "member" },
+          { conversationId: conv.id, userId: peer.id, role: "member" }
+        ]);
+        res.status(201).json(await chatV2ShapeConversation(conv, me));
+        return;
+      }
+      const title = typeof req.body?.title === "string" ? req.body.title.trim() : "";
+      const usernames = Array.isArray(req.body?.usernames) ? req.body.usernames : [];
+      if (!title) {
+        res.status(400).json({ error: "title is required for a group" });
+        return;
+      }
+      if (usernames.length < 1) {
+        res.status(400).json({ error: "Add at least one member username" });
+        return;
+      }
+      const memberIds = [me.id];
+      for (const name of usernames) {
+        const user = await chatV2FindUserByUsernameExact(String(name));
+        if (!user) {
+          res.status(400).json({ error: `User not found: ${name}` });
+          return;
+        }
+        if (!memberIds.includes(user.id)) memberIds.push(user.id);
+      }
+      if (memberIds.length < 2) {
+        res.status(400).json({ error: "A group needs at least one other member" });
+        return;
+      }
+      const [conv] = await db.insert(chatV2ConversationsTable).values({ type: "group", title, createdBy: me.id }).returning();
+      await db.insert(chatV2ConversationMembersTable).values(memberIds.map((id) => ({ conversationId: conv.id, userId: id, role: id === me.id ? "admin" : "member" })));
+      res.status(201).json(await chatV2ShapeConversation(conv, me));
+    } catch (err) {
+      logger.error({ err }, "Failed to create Chat V2 conversation");
+      res.status(500).json({ error: "Could not create conversation" });
+    }
+  });
+  // GET /conversations — only mine, with per-conversation unread count,
+  // last-message preview and the DM peer's last-seen / online state.
+  router.get("/conversations", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const memberships = await db.select().from(chatV2ConversationMembersTable).where(eq(chatV2ConversationMembersTable.userId, me.id)).orderBy(desc(chatV2ConversationMembersTable.id));
+      const convIds = memberships.map((m) => m.conversationId);
+      if (!convIds.length) {
+        res.json([]);
+        return;
+      }
+      const convs = await db.select().from(chatV2ConversationsTable).where(inArray(chatV2ConversationsTable.id, convIds)).orderBy(desc(chatV2ConversationsTable.id));
+      const out = [];
+      for (const conv of convs) out.push(await chatV2ShapeConversation(conv, me));
+      res.json(out);
+    } catch (err) {
+      logger.error({ err }, "Failed to list Chat V2 conversations");
+      res.status(500).json({ error: "Could not load conversations" });
+    }
+  });
+  // GET /conversations/:id/messages — paginated (?limit, ?before=<message id>).
+  // Hides deleted-for-everyone and my deleted-for-me. Fetching as a
+  // recipient upgrades 'sent' to 'delivered' (fetch = delivered); view-once
+  // media is returned only on the recipient's first fetch.
+  router.get("/conversations/:id/messages", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const convId = Number(req.params.id);
+      if (!Number.isSafeInteger(convId) || convId <= 0) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const [conv] = await db.select().from(chatV2ConversationsTable).where(eq(chatV2ConversationsTable.id, convId));
+      if (!conv) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const members = await chatV2ConversationMembers(convId);
+      const memberIds = members.map((m) => m.userId);
+      if (!memberIds.includes(me.id)) {
+        res.status(403).json({ error: "Not a member of this conversation" });
+        return;
+      }
+      const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 50));
+      const before = Number(req.query.before);
+      let rows = await db.select().from(chatV2MessagesTable).where(eq(chatV2MessagesTable.conversationId, convId)).orderBy(desc(chatV2MessagesTable.id)).limit(limit + 1);
+      if (Number.isSafeInteger(before) && before > 0) rows = rows.filter((r) => r.id < before);
+      const hasMore = rows.length > limit;
+      const page = rows.slice(0, limit);
+      const visible = page.filter((m) => {
+        if (m.deletedForEveryone) return false;
+        if (Array.isArray(m.isDeletedForMe) && m.isDeletedForMe.includes(me.id)) return false;
+        return true;
+      });
+      const shaped = await chatV2ShapeMessages(visible.slice().reverse(), me.id, memberIds);
+      // Fetch side-effects for the recipient: mark sent -> delivered, and
+      // consume view-once media on first fetch.
+      for (const m of visible) {
+        try {
+          if (m.senderId !== me.id && m.status === "sent") {
+            await db.update(chatV2MessagesTable).set({ status: "delivered" }).where(eq(chatV2MessagesTable.id, m.id));
+          }
+          if (m.viewOnce && m.senderId !== me.id) {
+            const seen = Array.isArray(m.viewedOnceBy) ? m.viewedOnceBy : [];
+            if (!seen.includes(me.id)) {
+              await db.update(chatV2MessagesTable).set({ viewedOnceBy: [...seen, me.id] }).where(eq(chatV2MessagesTable.id, m.id));
+            }
+          }
+        } catch (err) {
+          logger.warn({ err, messageId: m.id }, "Chat V2 fetch side-effect failed");
+        }
+      }
+      res.json({ messages: shaped, hasMore });
+    } catch (err) {
+      logger.error({ err }, "Failed to list Chat V2 messages");
+      res.status(500).json({ error: "Could not load messages" });
+    }
+  });
+  // POST /conversations/:id/messages — text/media, view_once, reply_to.
+  router.post("/conversations/:id/messages", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const convId = Number(req.params.id);
+      if (!Number.isSafeInteger(convId) || convId <= 0) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const [conv] = await db.select().from(chatV2ConversationsTable).where(eq(chatV2ConversationsTable.id, convId));
+      if (!conv) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const members = await chatV2ConversationMembers(convId);
+      const memberIds = members.map((m) => m.userId);
+      if (!memberIds.includes(me.id)) {
+        res.status(403).json({ error: "Not a member of this conversation" });
+        return;
+      }
+      const row = await chatV2SendMessage(conv, me, req.body || {});
+      const [shaped] = await chatV2ShapeMessages([row], me.id, memberIds);
+      res.status(201).json(shaped);
+    } catch (err) {
+      if (err?.status) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      logger.error({ err }, "Failed to send Chat V2 message");
+      res.status(500).json({ error: "Could not send message" });
+    }
+  });
+  // POST /messages/reply — notification-bar Reply action. The APK's FCM
+  // handler / foreground service calls this with the stored panel token so
+  // the user can reply WITHOUT opening the app first. Validates the sender
+  // is a member, marks the original notification read, and fans the reply
+  // out exactly like a normal send (ticks + notifications to the other side).
+  // Request: {conversationId, notificationId, body}. notificationId is
+  // optional: when given but not found / not the sender's, the reply still
+  // posts (a stale notification must never eat a reply).
+  // Response 201: the shaped message (same shape as POST .../messages).
+  router.post("/messages/reply", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const convId = Number(req.body?.conversationId);
+      const notificationId = Number(req.body?.notificationId);
+      if (!Number.isSafeInteger(convId) || convId <= 0) {
+        res.status(400).json({ error: "conversationId is required" });
+        return;
+      }
+      const [conv] = await db.select().from(chatV2ConversationsTable).where(eq(chatV2ConversationsTable.id, convId));
+      if (!conv) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const members = await chatV2ConversationMembers(convId);
+      const memberIds = members.map((m) => m.userId);
+      if (!memberIds.includes(me.id)) {
+        res.status(403).json({ error: "Not a member of this conversation" });
+        return;
+      }
+      if (Number.isSafeInteger(notificationId) && notificationId > 0) {
+        try {
+          await db.update(panelNotificationsTable).set({ isRead: true }).where(and(eq(panelNotificationsTable.id, notificationId), eq(panelNotificationsTable.recipientUserId, me.id)));
+        } catch (err) {
+          logger.warn({ err, notificationId }, "Chat V2 reply: could not mark notification read");
+        }
+      }
+      const row = await chatV2SendMessage(conv, me, req.body || {});
+      const [shaped] = await chatV2ShapeMessages([row], me.id, memberIds);
+      res.status(201).json(shaped);
+    } catch (err) {
+      if (err?.status) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
+      logger.error({ err }, "Failed to post Chat V2 notification reply");
+      res.status(500).json({ error: "Could not send reply" });
+    }
+  });
+  // PATCH /messages/:id — edit own message, within 15 minutes.
+  router.patch("/messages/:id", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const id = Number(req.params.id);
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        res.status(404).json({ error: "Message not found" });
+        return;
+      }
+      const [msg] = await db.select().from(chatV2MessagesTable).where(eq(chatV2MessagesTable.id, id));
+      if (!msg || msg.deletedForEveryone) {
+        res.status(404).json({ error: "Message not found" });
+        return;
+      }
+      if (msg.senderId !== me.id) {
+        res.status(403).json({ error: "Only your own messages can be edited" });
+        return;
+      }
+      if (Date.now() - new Date(msg.createdAt).getTime() > 15 * 60 * 1000) {
+        res.status(400).json({ error: "Messages can only be edited within 15 minutes" });
+        return;
+      }
+      const body = typeof req.body?.body === "string" ? req.body.body.trim() : "";
+      if (!body || body.length > 4000) {
+        res.status(400).json({ error: "A non-empty body is required" });
+        return;
+      }
+      const [updated] = await db.update(chatV2MessagesTable).set({ body, edited: true, editedAt: new Date() }).where(eq(chatV2MessagesTable.id, id)).returning();
+      const members = await chatV2ConversationMembers(msg.conversationId);
+      const [shaped] = await chatV2ShapeMessages([updated], me.id, members.map((m) => m.userId));
+      res.json(shaped);
+    } catch (err) {
+      logger.error({ err }, "Failed to edit Chat V2 message");
+      res.status(500).json({ error: "Could not edit message" });
+    }
+  });
+  // POST /messages/:id/delete — {mode:"for-me"|"for-everyone"}.
+  // for-everyone only for your own messages.
+  router.post("/messages/:id/delete", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const id = Number(req.params.id);
+      const mode = req.body?.mode === "for-everyone" ? "for-everyone" : "for-me";
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        res.status(404).json({ error: "Message not found" });
+        return;
+      }
+      const [msg] = await db.select().from(chatV2MessagesTable).where(eq(chatV2MessagesTable.id, id));
+      if (!msg) {
+        res.status(404).json({ error: "Message not found" });
+        return;
+      }
+      const members = await chatV2ConversationMembers(msg.conversationId);
+      if (!members.some((m) => m.userId === me.id)) {
+        res.status(403).json({ error: "Not a member of this conversation" });
+        return;
+      }
+      if (mode === "for-everyone") {
+        if (msg.senderId !== me.id) {
+          res.status(403).json({ error: "Only your own messages can be deleted for everyone" });
+          return;
+        }
+        await db.update(chatV2MessagesTable).set({ deletedForEveryone: true }).where(eq(chatV2MessagesTable.id, id));
+      } else {
+        const mine = Array.isArray(msg.isDeletedForMe) ? msg.isDeletedForMe : [];
+        if (!mine.includes(me.id)) {
+          await db.update(chatV2MessagesTable).set({ isDeletedForMe: [...mine, me.id] }).where(eq(chatV2MessagesTable.id, id));
+        }
+      }
+      res.json({ ok: true, mode });
+    } catch (err) {
+      logger.error({ err }, "Failed to delete Chat V2 message");
+      res.status(500).json({ error: "Could not delete message" });
+    }
+  });
+  // POST /conversations/:id/read — mark read (blue ticks), clear pending.
+  router.post("/conversations/:id/read", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const convId = Number(req.params.id);
+      if (!Number.isSafeInteger(convId) || convId <= 0) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const [conv] = await db.select().from(chatV2ConversationsTable).where(eq(chatV2ConversationsTable.id, convId));
+      if (!conv) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const members = await chatV2ConversationMembers(convId);
+      const memberIds = members.map((m) => m.userId);
+      if (!memberIds.includes(me.id)) {
+        res.status(403).json({ error: "Not a member of this conversation" });
+        return;
+      }
+      const msgs = await db.select().from(chatV2MessagesTable).where(eq(chatV2MessagesTable.conversationId, convId));
+      let readCount = 0;
+      for (const m of msgs) {
+        if (m.senderId === me.id) continue;
+        await db.insert(chatV2MessageReadsTable).values({ messageId: m.id, userId: me.id }).onConflictDoNothing();
+        readCount++;
+      }
+      // Persist 'read' on messages every recipient has now read.
+      const reads = await db.select().from(chatV2MessageReadsTable).where(inArray(chatV2MessageReadsTable.messageId, msgs.map((m) => m.id)));
+      const readsByMsg = new Map();
+      for (const r of reads) {
+        if (!readsByMsg.has(r.messageId)) readsByMsg.set(r.messageId, new Set());
+        readsByMsg.get(r.messageId).add(r.userId);
+      }
+      for (const m of msgs) {
+        if (m.status === "read") continue;
+        const recipients = memberIds.filter((id) => id !== m.senderId);
+        if (recipients.length && recipients.every((id) => (readsByMsg.get(m.id) || new Set()).has(id))) {
+          await db.update(chatV2MessagesTable).set({ status: "read" }).where(eq(chatV2MessagesTable.id, m.id));
+        }
+      }
+      res.json({ ok: true, readCount });
+    } catch (err) {
+      logger.error({ err }, "Failed to mark Chat V2 conversation read");
+      res.status(500).json({ error: "Could not mark conversation read" });
+    }
+  });
+  // POST /conversations/:id/favorite — toggle (or set with {favorite:bool}).
+  router.post("/conversations/:id/favorite", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const convId = Number(req.params.id);
+      if (!Number.isSafeInteger(convId) || convId <= 0) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const [conv] = await db.select().from(chatV2ConversationsTable).where(eq(chatV2ConversationsTable.id, convId));
+      if (!conv) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const members = await chatV2ConversationMembers(convId);
+      if (!members.some((m) => m.userId === me.id)) {
+        res.status(403).json({ error: "Not a member of this conversation" });
+        return;
+      }
+      const [existing] = await db.select().from(chatV2FavoritesTable).where(and(eq(chatV2FavoritesTable.userId, me.id), eq(chatV2FavoritesTable.conversationId, convId))).limit(1);
+      const want = typeof req.body?.favorite === "boolean" ? req.body.favorite : !existing;
+      if (want && !existing) {
+        await db.insert(chatV2FavoritesTable).values({ userId: me.id, conversationId: convId }).onConflictDoNothing();
+      } else if (!want && existing) {
+        await db.delete(chatV2FavoritesTable).where(eq(chatV2FavoritesTable.id, existing.id));
+      }
+      res.json({ conversationId: convId, favorite: want });
+    } catch (err) {
+      logger.error({ err }, "Failed to toggle Chat V2 favorite");
+      res.status(500).json({ error: "Could not update favorite" });
+    }
+  });
+  // GET /unread — Chat V2 unread counts ONLY (per-conversation + total).
+  // This is the Chat V2 badge source; panel-section badges were deliberately
+  // NOT added (the panel must not change).
+  router.get("/unread", requireAuth, async (req, res) => {
+    try {
+      const counts = await chatV2UnreadCounts(req.user.id);
+      let total = 0;
+      const conversations = [];
+      for (const [conversationId, unreadCount] of counts) {
+        total += unreadCount;
+        conversations.push({ conversationId, unreadCount });
+      }
+      res.json({ conversations, totalUnread: total });
+    } catch (err) {
+      logger.error({ err }, "Failed to load Chat V2 unread counts");
+      res.status(500).json({ error: "Could not load unread counts" });
+    }
+  });
+  // GET /status — all non-expired statuses (24h). POST /status — mine.
+  router.get("/status", requireAuth, async (req, res) => {
+    try {
+      const rows = await db.select().from(chatV2StatusTable).where(sql`${chatV2StatusTable.expiresAt} > now()`).orderBy(desc(chatV2StatusTable.createdAt)).limit(100);
+      const userIds = [...new Set(rows.map((r) => r.userId))];
+      const users = userIds.length ? await db.select().from(usersTable).where(inArray(usersTable.id, userIds)) : [];
+      const userById = new Map(users.map((u) => [u.id, u]));
+      res.json(rows.map((r) => ({ id: r.id, userId: r.userId, username: userById.get(r.userId)?.name || "", mediaUrl: r.mediaUrl || null, caption: r.caption || "", expiresAt: r.expiresAt, createdAt: r.createdAt })));
+    } catch (err) {
+      logger.error({ err }, "Failed to list Chat V2 statuses");
+      res.status(500).json({ error: "Could not load statuses" });
+    }
+  });
+  router.post("/status", requireAuth, async (req, res) => {
+    try {
+      const user = req.user;
+      const mediaUrl = typeof req.body?.mediaUrl === "string" ? req.body.mediaUrl.trim() : "";
+      const caption = typeof req.body?.caption === "string" ? req.body.caption.trim() : "";
+      if (!mediaUrl) {
+        res.status(400).json({ error: "mediaUrl is required" });
+        return;
+      }
+      const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      const [row] = await db.insert(chatV2StatusTable).values({ userId: user.id, mediaUrl, caption, expiresAt }).returning();
+      res.status(201).json({ id: row.id, userId: row.userId, username: user.name, mediaUrl: row.mediaUrl, caption: row.caption, expiresAt: row.expiresAt, createdAt: row.createdAt });
+    } catch (err) {
+      logger.error({ err }, "Failed to post Chat V2 status");
+      res.status(500).json({ error: "Could not post status" });
+    }
+  });
+  // GET /calls — calls I placed, received, or belong to as a group member.
+  router.get("/calls", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const memberships = await db.select().from(chatV2ConversationMembersTable).where(eq(chatV2ConversationMembersTable.userId, me.id));
+      const convIds = memberships.map((m) => m.conversationId);
+      const rows = await db.select().from(chatV2CallsTable).orderBy(desc(chatV2CallsTable.startedAt)).limit(50);
+      const mine = rows.filter((c) => c.callerId === me.id || c.calleeId === me.id || (c.conversationId && convIds.includes(c.conversationId)));
+      res.json(mine.map((c) => chatV2ShapeCall(c, me.id)));
+    } catch (err) {
+      logger.error({ err }, "Failed to list Chat V2 calls");
+      res.status(500).json({ error: "Could not load calls" });
+    }
+  });
+  // POST /calls — invite: creates the call row + notifies callee/members.
+  // A fresh invite has status 'missed' with no ended_at; `ringing` in the
+  // response is true for the first 60s — the notification is the live invite
+  // signal, and PATCH sets the final outcome (answered/declined/missed).
+  router.post("/calls", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const convId = Number(req.body?.conversationId);
+      const kind = req.body?.kind === "video" ? "video" : "audio";
+      if (!Number.isSafeInteger(convId) || convId <= 0) {
+        res.status(400).json({ error: "conversationId is required" });
+        return;
+      }
+      const [conv] = await db.select().from(chatV2ConversationsTable).where(eq(chatV2ConversationsTable.id, convId));
+      if (!conv) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const members = await chatV2ConversationMembers(convId);
+      const memberIds = members.map((m) => m.userId);
+      if (!memberIds.includes(me.id)) {
+        res.status(403).json({ error: "Not a member of this conversation" });
+        return;
+      }
+      const calleeId = conv.type === "dm" ? memberIds.find((id) => id !== me.id) ?? null : null;
+      const [row] = await db.insert(chatV2CallsTable).values({ conversationId: convId, callerId: me.id, calleeId, kind, status: "missed" }).returning();
+      const recipients = conv.type === "dm" ? (calleeId ? [calleeId] : []) : memberIds.filter((id) => id !== me.id);
+      await notifyPanelUsers({
+        actorUser: me,
+        section: "chat-v2",
+        kind: "chat_v2_call",
+        title: `${me.name} is calling you`,
+        body: `${kind === "video" ? "Video" : "Voice"} call`,
+        itemName: conv.type === "group" ? conv.title || "Group" : me.name,
+        refType: "chat_v2_call",
+        refId: row.id,
+        dedupeKey: `chat_v2_call:${row.id}`,
+        recipientIds: recipients
+      });
+      res.status(201).json(chatV2ShapeCall(row, me.id));
+    } catch (err) {
+      logger.error({ err }, "Failed to start Chat V2 call");
+      res.status(500).json({ error: "Could not start call" });
+    }
+  });
+  // PATCH /calls/:id — answered / declined / missed (+ optional endedAt).
+  router.patch("/calls/:id", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const id = Number(req.params.id);
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        res.status(404).json({ error: "Call not found" });
+        return;
+      }
+      const [call] = await db.select().from(chatV2CallsTable).where(eq(chatV2CallsTable.id, id));
+      if (!call) {
+        res.status(404).json({ error: "Call not found" });
+        return;
+      }
+      const members = call.conversationId ? await chatV2ConversationMembers(call.conversationId) : [];
+      const memberIds = members.map((m) => m.userId);
+      if (call.callerId !== me.id && call.calleeId !== me.id && !memberIds.includes(me.id)) {
+        res.status(403).json({ error: "Not part of this call" });
+        return;
+      }
+      const status = req.body?.status;
+      if (!["answered", "declined", "missed"].includes(status)) {
+        res.status(400).json({ error: "status must be answered, declined or missed" });
+        return;
+      }
+      const endedAt = req.body?.endedAt ? new Date(req.body.endedAt) : null;
+      const [updated] = await db.update(chatV2CallsTable).set({ status, ...(endedAt && !Number.isNaN(endedAt.getTime()) ? { endedAt } : {}) }).where(eq(chatV2CallsTable.id, id)).returning();
+      res.json(chatV2ShapeCall(updated, me.id));
+    } catch (err) {
+      logger.error({ err }, "Failed to update Chat V2 call");
+      res.status(500).json({ error: "Could not update call" });
+    }
+  });
+  // Channels (also mounted at /api/channels). Any panel user can read;
+  // only the MAIN ADMIN can post.
+  router.get("/channels", requireAuth, chatV2ListChannels);
+  router.get("/channels/:id/messages", requireAuth, chatV2GetChannelMessages);
+  router.post("/channels/:id/messages", requireMainAdmin, chatV2PostChannelMessage);
+  router.delete("/channels/:id/messages/:mid", requireAdmin, chatV2DeleteChannelMessage);
+  // GET /presence/:userId — last_seen + online (heartbeat < 60s).
+  router.get("/presence/:userId", requireAuth, async (req, res) => {
+    try {
+      const userId = Number(req.params.userId);
+      if (!Number.isSafeInteger(userId) || userId <= 0) {
+        res.status(400).json({ error: "Invalid user id" });
+        return;
+      }
+      const presence = await chatV2PresenceMap([userId]);
+      const p = presence.get(userId);
+      res.json({ userId, lastSeen: p?.lastSeen || null, isOnline: !!p?.isOnline });
+    } catch (err) {
+      logger.error({ err }, "Failed to load Chat V2 presence");
+      res.status(500).json({ error: "Could not load presence" });
+    }
+  });
+  // POST /presence/heartbeat — updates last_seen / is_online.
+  router.post("/presence/heartbeat", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const now = new Date();
+      const updated = await db.update(chatV2PresenceTable).set({ lastSeen: now, isOnline: true }).where(eq(chatV2PresenceTable.userId, me.id)).returning({ userId: chatV2PresenceTable.userId });
+      if (!updated.length) {
+        await db.insert(chatV2PresenceTable).values({ userId: me.id, lastSeen: now, isOnline: true }).onConflictDoNothing();
+      }
+      res.json({ ok: true, userId: me.id, lastSeen: now, isOnline: true });
+    } catch (err) {
+      logger.error({ err }, "Failed to update Chat V2 presence");
+      res.status(500).json({ error: "Could not update presence" });
+    }
+  });
+  // POST /push/subscribe — upsert this device's FCM token.
+  router.post("/push/subscribe", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const fcmToken = typeof req.body?.fcmToken === "string" ? req.body.fcmToken.trim() : "";
+      const platform = typeof req.body?.platform === "string" ? req.body.platform.trim() : null;
+      if (!fcmToken || fcmToken.length > 500) {
+        res.status(400).json({ error: "fcmToken is required" });
+        return;
+      }
+      const updated = await db.update(chatV2DevicesTable).set({ userId: me.id, platform, updatedAt: new Date() }).where(eq(chatV2DevicesTable.fcmToken, fcmToken)).returning({ userId: chatV2DevicesTable.userId });
+      if (!updated.length) {
+        await db.insert(chatV2DevicesTable).values({ userId: me.id, fcmToken, platform }).onConflictDoNothing();
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      logger.error({ err }, "Failed to subscribe Chat V2 push device");
+      res.status(500).json({ error: "Could not subscribe device" });
+    }
+  });
+  return router;
+})();
+// ---------- /api/channels router (same channel handlers, panel-style mount) ----------
+var channels_default = (() => {
+  var router = (0, import_express9.Router)();
+  router.get("/", requireAuth, chatV2ListChannels);
+  router.get("/:id/messages", requireAuth, chatV2GetChannelMessages);
+  router.post("/:id/messages", requireMainAdmin, chatV2PostChannelMessage);
+  router.delete("/:id/messages/:mid", requireAdmin, chatV2DeleteChannelMessage);
+  return router;
+})();
+
 // src/routes/index.ts
 var router9 = (0, import_express9.Router)();
 router9.use(health_default);
@@ -73149,6 +74415,8 @@ router9.use("/slots-items", slotsItems_default);
 router9.use("/approved-slots", approvedSlots_default);
 router9.use("/draft-orders", draftOrders_default);
 router9.use("/notifications", notifications_default);
+router9.use("/chat-v2", chatV2_default);
+router9.use("/channels", channels_default);
 var routes_default = router9;
 
 // src/app.ts
@@ -73228,6 +74496,7 @@ app_default.listen(port, async (err) => {
   await ensureApprovedSlotsItems();
   await ensureDraftOrders();
   await ensurePanelNotifications();
+  await ensureChatV2();
   startExecutor();
 });
 /*! Bundled license information:

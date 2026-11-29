@@ -1,0 +1,314 @@
+// Chat V2 backend — local test (fetch-based, no browser, no live Neon DB).
+// Spins the real api-server/index.mjs against a FRESH local Postgres DB
+// (cloned from the local a4chand_panel_test schema DB) and verifies:
+// exact-username search, no list-all-users endpoint, DM/group/@tag fan-out,
+// channel admin-only posting, ticks sent->delivered->read, presence,
+// Chat V2 unread counts, notification-bar reply, edit/delete windows,
+// status, calls, push subscribe, dedupe, and that everything works with
+// FCM unconfigured (pending queue is the delivery path).
+// Run: cd ~/workspace/zip-to-app/panel-repo && node test/chat-v2-backend-test.mjs
+// Needs: local Postgres 16 + passwordless `sudo -n -u postgres` (as in this VM).
+import { spawn, execSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const PORT = process.env.CHATV2_TEST_PORT || "5003";
+const BASE = process.env.PANEL_BASE || `http://localhost:${PORT}`;
+const DB = "a4chand_chatv2_test";
+const ROLE = "chatv2test";
+const PASSWORD = randomBytes(12).toString("hex");
+const LOG = "/tmp/chatv2-backend-test-server.log";
+let child = null; // declared up here so cleanup() is safe even if setup fails early
+let pass = 0, fail = 0;
+function check(name, ok, extra = "") {
+  if (ok) { pass++; console.log(`PASS  ${name}`); }
+  else { fail++; console.log(`FAIL  ${name} ${extra}`); }
+}
+function psql(db, sql) {
+  // SQL via stdin (never a -c shell string): dollar-quoting ($$) is safe.
+  execSync(`sudo -n -u postgres psql ${db ? `-d ${db}` : ""} -v ON_ERROR_STOP=1`, { input: sql, stdio: ["pipe", "pipe", "pipe"] });
+}
+function sh(cmd) {
+  execSync(cmd, { stdio: "pipe" });
+}
+
+// ---------- (0) fresh test DB ----------
+try {
+  try { psql(null, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname='a4chand_panel_test' AND pid <> pg_backend_pid()`); } catch {}
+  sh(`sudo -n -u postgres dropdb --if-exists ${DB}`);
+  sh(`sudo -n -u postgres dropuser --if-exists ${ROLE}`);
+  sh(`sudo -n -u postgres psql -v ON_ERROR_STOP=1 -c "CREATE ROLE ${ROLE} LOGIN PASSWORD '${PASSWORD}'"`);
+  sh(`sudo -n -u postgres createdb -T a4chand_panel_test -O ${ROLE} ${DB}`);
+  // Give the test role ownership of ONLY the tables/sequences inside the
+  // fresh test DB. NEVER use REASSIGN OWNED: it also reassigns ownership of
+  // the a4chand / a4chand_panel_test databases themselves (seen 2026-11-29,
+  // fixed by ALTER DATABASE ... OWNER TO a4chand).
+  psql(DB, `DO $$ DECLARE r record; BEGIN
+    FOR r IN SELECT tablename FROM pg_tables WHERE schemaname='public' LOOP
+      EXECUTE 'ALTER TABLE public.' || quote_ident(r.tablename) || ' OWNER TO ${ROLE}';
+    END LOOP;
+    FOR r IN SELECT sequence_name FROM information_schema.sequences WHERE sequence_schema='public' LOOP
+      EXECUTE 'ALTER SEQUENCE public.' || quote_ident(r.sequence_name) || ' OWNER TO ${ROLE}';
+    END LOOP;
+  END $$;`);
+  psql(DB, `GRANT CREATE ON SCHEMA public TO ${ROLE}`);
+  console.log("test DB ready:", DB);
+} catch (err) {
+  console.error("FATAL: could not prepare test DB:", err.message);
+  process.exit(2);
+}
+
+// ---------- (0b) spawn the API server (no FCM env on purpose) ----------
+const logStream = fs.createWriteStream(LOG, { flags: "w" });
+child = spawn("node", ["api-server/index.mjs"], {
+  cwd: REPO,
+  env: {
+    ...process.env,
+    DATABASE_URL: `postgresql://${ROLE}:${PASSWORD}@127.0.0.1:5432/${DB}`,
+    PORT,
+    SESSION_SECRET: "chatv2-test-secret",
+  },
+  stdio: ["ignore", "pipe", "pipe"],
+});
+child.stdout.pipe(logStream);
+child.stderr.pipe(logStream);
+const cleanup = () => {
+  try { child.kill("SIGTERM"); } catch {}
+  try { sh(`sudo -n -u postgres dropdb --if-exists ${DB}`); } catch {}
+  try { sh(`sudo -n -u postgres dropuser --if-exists ${ROLE}`); } catch {}
+};
+process.on("exit", cleanup);
+process.on("SIGINT", () => process.exit(130));
+
+async function req(method, path, token, body) {
+  const headers = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  let payload;
+  if (body !== undefined) { headers["Content-Type"] = "application/json"; payload = JSON.stringify(body); }
+  const res = await fetch(BASE + path, { method, headers, body: payload });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch {}
+  return { status: res.status, json, text };
+}
+async function login(email) {
+  const r = await req("POST", "/api/auth/login", null, { email, password: "testpass123" });
+  if (r.status !== 200 || !r.json?.token) throw new Error(`login ${email} failed: ${r.status} ${r.text.slice(0, 200)}`);
+  return { token: r.json.token, user: r.json.user };
+}
+async function notifs(token) {
+  const r = await req("GET", "/api/notifications", token);
+  if (r.status !== 200) throw new Error(`GET notifications failed: ${r.status} ${r.text}`);
+  return r.json;
+}
+const countKind = (list, kind, refId) => list.notifications.filter((n) => n.kind === kind && (refId === undefined || n.refId === refId)).length;
+
+let up = false;
+for (let i = 0; i < 60; i++) {
+  try {
+    const r = await fetch(BASE + "/api/healthz");
+    if (r.status === 200) { up = true; break; }
+  } catch {}
+  await new Promise((r) => setTimeout(r, 500));
+}
+check("(0) API server up on test DB", up);
+if (!up) { console.log("server log tail:"); try { console.log(fs.readFileSync(LOG, "utf8").slice(-3000)); } catch {} process.exit(1); }
+
+const admin = await login("aymen4chand@gmail.com");
+const u1 = await login("user1@test.local");
+const u2 = await login("user2@test.local");
+console.log(`logged in: admin id=${admin.user.id}, user1 id=${u1.user.id}, user2 id=${u2.user.id}`);
+
+// ---------- (a) /me: username IS the panel name ----------
+let r = await req("GET", "/api/chat-v2/me", admin.token);
+check("(a) GET /me: username = panel name", r.status === 200 && r.json?.username === "A4CHAND Admin" && r.json?.isMainAdmin === true, `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("GET", "/api/chat-v2/me", null);
+check("(a) GET /me without token: 401", r.status === 401, `got ${r.status}`);
+
+// ---------- (b) exact-username search only ----------
+r = await req("GET", "/api/chat-v2/search?username=Test%20User%201", admin.token);
+check("(b) search exact name finds one user", r.status === 200 && r.json?.user?.id === u1.user.id && !Array.isArray(r.json?.user), `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("GET", "/api/chat-v2/search?username=test%20user%201", admin.token);
+check("(b) search is case-insensitive", r.status === 200 && r.json?.user?.id === u1.user.id);
+r = await req("GET", "/api/chat-v2/search?username=user1", admin.token);
+check("(b) search by email local-part finds user", r.status === 200 && r.json?.user?.id === u1.user.id);
+r = await req("GET", "/api/chat-v2/search?username=Test%20User", admin.token);
+check("(b) search partial name returns nothing", r.status === 200 && r.json?.user === null, `got ${JSON.stringify(r.json)}`);
+r = await req("GET", "/api/chat-v2/search?username=nobody", admin.token);
+check("(b) search unknown returns nothing", r.status === 200 && r.json?.user === null);
+r = await req("GET", "/api/chat-v2/search", admin.token);
+check("(b) search without username: 400", r.status === 400, `got ${r.status}`);
+r = await req("GET", "/api/chat-v2/users", admin.token);
+check("(b) no list-all-users endpoint under chat-v2 (404)", r.status === 404, `got ${r.status}`);
+
+// ---------- (c) DM + recipient-only notification + unread ----------
+r = await req("POST", "/api/chat-v2/conversations", admin.token, { username: "Test User 1" });
+check("(c) DM create 201", r.status === 201 && r.json?.id, `got ${r.status} ${r.text.slice(0, 200)}`);
+const dmId = r.json?.id;
+r = await req("POST", "/api/chat-v2/conversations", admin.token, { username: "Test User 1" });
+check("(c) DM re-create returns same conversation (dedupe)", r.status === 200 && r.json?.id === dmId, `got ${r.status} id=${r.json?.id}`);
+r = await req("POST", "/api/chat-v2/conversations", admin.token, { username: "Test User 1" });
+const dmAgain = r.json?.id === dmId;
+check("(c) DM create is idempotent", dmAgain);
+r = await req("POST", "/api/chat-v2/conversations", admin.token, { username: "Ghost User" });
+check("(c) DM to unknown user: 404", r.status === 404, `got ${r.status}`);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/messages`, admin.token, { body: "Hello from admin DM" });
+check("(c) DM send 201, status sent", r.status === 201 && r.json?.status === "sent", `got ${r.status} ${r.text.slice(0, 200)}`);
+const dmMsgId = r.json?.id;
+let [n1, n2, na] = [await notifs(u1.token), await notifs(u2.token), await notifs(admin.token)];
+check("(c) DM: recipient-only notification", countKind(n1, "chat_v2_message", dmId) === 1 && countKind(n2, "chat_v2_message", dmId) === 0 && countKind(na, "chat_v2_message", dmId) === 0, `u1=${countKind(n1, "chat_v2_message", dmId)} u2=${countKind(n2, "chat_v2_message", dmId)} admin=${countKind(na, "chat_v2_message", dmId)}`);
+r = await req("GET", "/api/chat-v2/unread", u1.token);
+check("(c) unread: recipient 1, sender 0", r.status === 200 && r.json?.totalUnread === 1 && r.json?.conversations?.[0]?.conversationId === dmId, `got ${JSON.stringify(r.json)}`);
+r = await req("GET", "/api/chat-v2/unread", admin.token);
+check("(c) unread: sender total 0", r.status === 200 && r.json?.totalUnread === 0, `got ${JSON.stringify(r.json)}`);
+r = await req("GET", "/api/notifications/unread-by-section", admin.token);
+check("(c) panel-section badge endpoint NOT added (404)", r.status === 404, `got ${r.status}`);
+
+// ---------- (d) ticks: sent -> delivered (fetch) -> read (blue) ----------
+// user2 never heartbeats: offline. Admin sends, sees 'sent'; user2 fetches,
+// admin then sees 'delivered'; user2 marks read, admin sees 'read'.
+r = await req("POST", "/api/chat-v2/conversations", admin.token, { username: "Test User 2" });
+const dm2Id = r.json?.id;
+await req("POST", `/api/chat-v2/conversations/${dm2Id}/messages`, admin.token, { body: "Tick test" });
+r = await req("GET", `/api/chat-v2/conversations/${dm2Id}/messages`, admin.token);
+check("(d) tick: sent while recipient offline", r.status === 200 && r.json?.messages?.[0]?.status === "sent", `got ${JSON.stringify(r.json?.messages?.map((m) => m.status))}`);
+await req("GET", `/api/chat-v2/conversations/${dm2Id}/messages`, u2.token);
+r = await req("GET", `/api/chat-v2/conversations/${dm2Id}/messages`, admin.token);
+check("(d) tick: delivered after recipient fetches", r.json?.messages?.[0]?.status === "delivered", `got ${JSON.stringify(r.json?.messages?.map((m) => m.status))}`);
+r = await req("POST", `/api/chat-v2/conversations/${dm2Id}/read`, u2.token);
+check("(d) mark read 200", r.status === 200, `got ${r.status}`);
+r = await req("GET", `/api/chat-v2/conversations/${dm2Id}/messages`, admin.token);
+check("(d) tick: read (blue) after recipient marks read", r.json?.messages?.[0]?.status === "read", `got ${JSON.stringify(r.json?.messages?.map((m) => m.status))}`);
+r = await req("GET", "/api/chat-v2/unread", u2.token);
+check("(d) unread cleared after read", r.json?.totalUnread === 0, `got ${JSON.stringify(r.json)}`);
+// online recipient: heartbeat -> delivered immediately on sender's view.
+await req("POST", "/api/chat-v2/presence/heartbeat", u1.token);
+r = await req("GET", `/api/chat-v2/conversations/${dmId}/messages`, admin.token);
+check("(d) tick: delivered while recipient online (heartbeat)", r.json?.messages?.[0]?.status === "delivered", `got ${JSON.stringify(r.json?.messages?.map((m) => m.status))}`);
+
+// ---------- (e) presence ----------
+r = await req("POST", "/api/chat-v2/presence/heartbeat", u1.token);
+check("(e) heartbeat 200", r.status === 200 && r.json?.isOnline === true, `got ${r.status} ${r.text.slice(0, 120)}`);
+r = await req("GET", `/api/chat-v2/presence/${u1.user.id}`, admin.token);
+const lastSeenMs = r.json?.lastSeen ? Date.now() - new Date(r.json.lastSeen).getTime() : 1e9;
+check("(e) presence: last_seen within seconds + online", r.status === 200 && r.json?.isOnline === true && lastSeenMs < 10000, `got ${JSON.stringify(r.json)} ageMs=${lastSeenMs}`);
+r = await req("GET", `/api/chat-v2/presence/${admin.user.id}`, u1.token);
+check("(e) presence: no heartbeat -> offline", r.status === 200 && r.json?.isOnline === false, `got ${JSON.stringify(r.json)}`);
+
+// ---------- (f) group + @tag narrows fan-out ----------
+r = await req("POST", "/api/chat-v2/conversations", admin.token, { type: "group", title: "Test Group", usernames: ["Test User 1", "Test User 2"] });
+check("(f) group create 201", r.status === 201 && r.json?.type === "group", `got ${r.status} ${r.text.slice(0, 200)}`);
+const groupId = r.json?.id;
+const before1 = (await notifs(u1.token)).notifications.filter((n) => n.kind === "chat_v2_message" && n.refId === groupId).length;
+const before2 = (await notifs(u2.token)).notifications.filter((n) => n.kind === "chat_v2_message" && n.refId === groupId).length;
+r = await req("POST", `/api/chat-v2/conversations/${groupId}/messages`, admin.token, { body: "Hello group" });
+check("(f) group send 201", r.status === 201, `got ${r.status}`);
+n1 = await notifs(u1.token); n2 = await notifs(u2.token);
+check("(f) group send: both members notified", countKind(n1, "chat_v2_message", groupId) === before1 + 1 && countKind(n2, "chat_v2_message", groupId) === before2 + 1);
+r = await req("POST", `/api/chat-v2/conversations/${groupId}/messages`, admin.token, { body: "Hi @Test User 2, this is for you" });
+check("(f) @tag send 201", r.status === 201, `got ${r.status}`);
+n1 = await notifs(u1.token); n2 = await notifs(u2.token);
+check("(f) @tag: ONLY tagged member notified", countKind(n1, "chat_v2_message", groupId) === before1 + 1 && countKind(n2, "chat_v2_message", groupId) === before2 + 2, `u1=${countKind(n1, "chat_v2_message", groupId)} u2=${countKind(n2, "chat_v2_message", groupId)}`);
+
+// ---------- (g) notification-bar reply ----------
+n1 = await notifs(u1.token);
+const dmNotif = n1.notifications.find((n) => n.kind === "chat_v2_message" && n.refId === dmId && !n.isRead);
+check("(g) reply: unread DM notification exists", !!dmNotif, `found=${n1.notifications.filter((n) => n.kind === "chat_v2_message" && n.refId === dmId).length}`);
+r = await req("POST", "/api/chat-v2/messages/reply", u1.token, { conversationId: dmId, notificationId: dmNotif?.id, body: "Reply from the notification bar" });
+check("(g) reply endpoint 201", r.status === 201 && r.json?.body === "Reply from the notification bar", `got ${r.status} ${r.text.slice(0, 200)}`);
+n1 = await notifs(u1.token);
+const marked = n1.notifications.find((n) => n.id === dmNotif?.id);
+check("(g) reply: original notification marked read", marked?.isRead === true, `isRead=${marked?.isRead}`);
+na = await notifs(admin.token);
+check("(g) reply: fanned out to the other side", countKind(na, "chat_v2_message", dmId) >= 1);
+r = await req("GET", "/api/chat-v2/unread", admin.token);
+check("(g) reply: sender now has unread 1", r.json?.totalUnread === 1, `got ${JSON.stringify(r.json)}`);
+r = await req("POST", "/api/chat-v2/messages/reply", u2.token, { conversationId: dmId, notificationId: 999999, body: "I am not a member" });
+check("(g) reply by non-member: 403", r.status === 403, `got ${r.status}`);
+r = await req("POST", "/api/chat-v2/messages/reply", u1.token, { conversationId: dmId, notificationId: 999999, body: "Stale notification id still posts" });
+check("(g) reply with unknown notification id still posts (lenient)", r.status === 201, `got ${r.status} ${r.text.slice(0, 120)}`);
+
+// ---------- (h) channels: admin-only post, all-users notify ----------
+r = await req("GET", "/api/chat-v2/channels", u1.token);
+check("(h) channels list has seeded A4CHAND Channel", r.status === 200 && r.json?.some((c) => c.name === "A4CHAND Channel"), `got ${r.status} ${r.text.slice(0, 200)}`);
+const channelId = r.json?.find((c) => c.name === "A4CHAND Channel")?.id;
+r = await req("GET", "/api/channels", u2.token);
+check("(h) GET /api/channels also lists it", r.status === 200 && r.json?.some((c) => c.name === "A4CHAND Channel"), `got ${r.status}`);
+r = await req("POST", `/api/channels/${channelId}/messages`, u1.token, { body: "I should not post" });
+check("(h) channel post by non-admin: 403", r.status === 403, `got ${r.status}`);
+r = await req("POST", `/api/channels/${channelId}/messages`, admin.token, { body: "Channel announcement" });
+check("(h) channel post by main admin: 201", r.status === 201 && r.json?.id, `got ${r.status} ${r.text.slice(0, 160)}`);
+const chanMsgId = r.json?.id;
+n1 = await notifs(u1.token); n2 = await notifs(u2.token);
+check("(h) channel post: all users notified", countKind(n1, "channel_post", channelId) === 1 && countKind(n2, "channel_post", channelId) === 1, `u1=${countKind(n1, "channel_post", channelId)} u2=${countKind(n2, "channel_post", channelId)}`);
+r = await req("GET", `/api/channels/${channelId}/messages`, u1.token);
+check("(h) channel messages readable by any user", r.status === 200 && r.json?.messages?.some((m) => m.id === chanMsgId), `got ${r.status}`);
+r = await req("DELETE", `/api/channels/${channelId}/messages/${chanMsgId}`, u1.token);
+check("(h) channel delete by non-admin: 403", r.status === 403, `got ${r.status}`);
+r = await req("DELETE", `/api/channels/${channelId}/messages/${chanMsgId}`, admin.token);
+check("(h) channel delete by admin: 200", r.status === 200, `got ${r.status}`);
+
+// ---------- (i) edit / delete windows ----------
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/messages`, admin.token, { body: "Edit me" });
+const editMsgId = r.json?.id;
+r = await req("PATCH", `/api/chat-v2/messages/${editMsgId}`, u1.token, { body: "hijack" });
+check("(i) edit someone else's message: 403", r.status === 403, `got ${r.status}`);
+r = await req("PATCH", `/api/chat-v2/messages/${editMsgId}`, admin.token, { body: "Edited text" });
+check("(i) edit own message within 15 min: edited=true", r.status === 200 && r.json?.edited === true && r.json?.body === "Edited text", `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("POST", `/api/chat-v2/messages/${editMsgId}/delete`, u1.token, { mode: "for-everyone" });
+check("(i) delete-for-everyone someone else's: 403", r.status === 403, `got ${r.status}`);
+r = await req("POST", `/api/chat-v2/messages/${editMsgId}/delete`, admin.token, { mode: "for-everyone" });
+check("(i) delete-for-everyone own: 200", r.status === 200, `got ${r.status}`);
+r = await req("GET", `/api/chat-v2/conversations/${dmId}/messages`, u1.token);
+check("(i) deleted-for-everyone hidden from peer", r.status === 200 && !r.json?.messages?.some((m) => m.id === editMsgId), `got ${JSON.stringify(r.json?.messages?.map((m) => m.id))}`);
+r = await req("POST", `/api/chat-v2/messages/${dmMsgId}/delete`, u1.token, { mode: "for-me" });
+check("(i) delete-for-me: 200", r.status === 200, `got ${r.status}`);
+r = await req("GET", `/api/chat-v2/conversations/${dmId}/messages`, u1.token);
+check("(i) delete-for-me hidden only for me", r.status === 200 && !r.json?.messages?.some((m) => m.id === dmMsgId));
+r = await req("GET", `/api/chat-v2/conversations/${dmId}/messages`, admin.token);
+check("(i) delete-for-me still visible to sender", r.status === 200 && r.json?.messages?.some((m) => m.id === dmMsgId));
+
+// ---------- (j) favorites / status / calls / push subscribe ----------
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/favorite`, u1.token, {});
+check("(j) favorite toggle on", r.status === 200 && r.json?.favorite === true, `got ${r.status} ${JSON.stringify(r.json)}`);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/favorite`, u1.token, {});
+check("(j) favorite toggle off", r.status === 200 && r.json?.favorite === false);
+r = await req("POST", "/api/chat-v2/status", u1.token, { mediaUrl: "https://example.com/s.jpg", caption: "hi" });
+const expMs = r.json?.expiresAt ? new Date(r.json.expiresAt).getTime() - Date.now() : 0;
+check("(j) status post 201, expires ~24h", r.status === 201 && expMs > 23 * 3600 * 1000 && expMs < 25 * 3600 * 1000, `got ${r.status} expMs=${expMs}`);
+r = await req("GET", "/api/chat-v2/status", admin.token);
+check("(j) status list shows it", r.status === 200 && r.json?.some((s) => s.caption === "hi"));
+r = await req("POST", "/api/chat-v2/calls", admin.token, { conversationId: dmId, kind: "audio" });
+check("(j) call invite 201, ringing", r.status === 201 && r.json?.ringing === true && r.json?.status === "missed", `got ${r.status} ${r.text.slice(0, 200)}`);
+const callId = r.json?.id;
+n1 = await notifs(u1.token);
+check("(j) call invite notified callee only", countKind(n1, "chat_v2_call", callId) === 1);
+r = await req("PATCH", `/api/chat-v2/calls/${callId}`, u1.token, { status: "answered" });
+check("(j) call answered 200", r.status === 200 && r.json?.status === "answered", `got ${r.status}`);
+r = await req("POST", "/api/chat-v2/push/subscribe", u1.token, { fcmToken: "test-token-abc", platform: "android" });
+check("(j) push subscribe 200", r.status === 200 && r.json?.ok === true, `got ${r.status} ${r.text.slice(0, 120)}`);
+r = await req("POST", "/api/chat-v2/push/subscribe", u1.token, { fcmToken: "test-token-abc", platform: "android" });
+check("(j) push subscribe upsert (same token again) 200", r.status === 200, `got ${r.status}`);
+
+// ---------- (k) dedupe: one event = one notification row ----------
+n1 = await notifs(u1.token);
+const dmCount = countKind(n1, "chat_v2_message", dmId);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/messages`, admin.token, { body: "Second distinct message" });
+n1 = await notifs(u1.token);
+check("(k) dedupe: second event adds exactly one row", countKind(n1, "chat_v2_message", dmId) === dmCount + 1, `before=${dmCount} after=${countKind(n1, "chat_v2_message", dmId)}`);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/read`, u1.token);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/read`, u1.token);
+check("(k) double read is harmless", r.status === 200);
+
+// ---------- (l) FCM unconfigured: server logged it once, never threw ----------
+await new Promise((r) => setTimeout(r, 300));
+let log = "";
+try { log = fs.readFileSync(LOG, "utf8"); } catch {}
+check("(l) FCM unconfigured logged once, sends still worked", log.includes("FCM not configured"), "log line missing");
+
+console.log(`\nchat-v2 backend test: ${pass} passed, ${fail} failed`);
+try { child.kill("SIGTERM"); } catch {}
+process.exit(fail > 0 ? 1 : 0);

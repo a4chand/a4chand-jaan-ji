@@ -7,14 +7,15 @@
 // user1@test.local (id 2), all password 'testpass123'.
 // Checks: homepage + healthz, bundle carries the Chat V2 / Channels sidebar
 // entries (Chat V2 directly after Chat, Channels directly below Chat V2),
-// the routes, the V2 iframe URL (exact, no other URL), and the main-admin-only
-// Channels guard; /api/auth/me returns the right email/role for admin vs user.
-// NOTE: the V2 service itself (a4chand-chat-v2-production.up.railway.app)
-// may not be live yet — this test does NOT require it to respond; the iframe
-// shows the app as soon as it goes live. Live framing headers can only be
-// checked once the service answers.
+// the routes, the Chat V2 iframe src (in-panel /chat-v2/index.html — the old
+// external a4chand-chat-v2-production service is retired), and the
+// main-admin-only Channels guard; /api/auth/me returns the right email/role
+// for admin vs user.
+// NOTE: Chat V2 now lives INSIDE the panel (chat-v2/index.html + /api/chat-v2/*);
+// there is no external V2 service any more, so this test asserts the in-panel
+// src and that no chat-v2-production URL remains in the bundle.
 const BASE = process.env.PANEL_BASE || "http://localhost:5000";
-const V2 = "https://a4chand-chat-v2-production.up.railway.app/";
+const V2 = "/chat-v2/index.html";
 let pass = 0, fail = 0;
 function check(name, ok, extra = "") {
   if (ok) { pass++; console.log(`PASS  ${name}`); }
@@ -58,12 +59,28 @@ check("(b) sidebar guard hides mainAdminOnly from non-main-admin",
   b.includes('if(g.mainAdminOnly&&!(i&&i.email&&i.email.toLowerCase()==="aymen4chand@gmail.com"))return null;'));
 check("(b) routes /chat-v2 + /channels present",
   b.includes('{path:"/chat-v2",component:C2e}') && b.includes('{path:"/channels",component:H2e}'));
-check("(b) Chat V2 iframe URL is exactly the V2 production URL",
-  b.includes(`src:"${V2}"`) && !b.includes("a4chand-chat-v2-production.up.railway.app/updates") && !b.includes("a4chand-chat-v2-production.up.railway.app/channels"));
+check("(b) Chat V2 iframe src is the in-panel /chat-v2/index.html, no external V2 URL",
+  b.includes(`src:"${V2}"`) && !b.includes("chat-v2-production.up.railway.app"));
 check("(b) old Chat (V1) route + URL untouched",
   b.includes('{path:"/chat",component:Uxe}') && b.includes('src:"https://a4chand-chat-production.up.railway.app/"'));
 check("(b) Channels component gates on main-admin email",
   b.includes('function H2e(){const{data:e}=Nd(),t=e&&e.email&&e.email.toLowerCase()==="aymen4chand@gmail.com"'));
+// ---------- (b2) Chat V2 full-screen (Slots pattern), scoped to C2e only ----------
+// Uxe (V1 Chat) and H2e (Channels) keep their boxed calc(100dvh - 180px)
+// container by design — only C2e must be full-screen.
+const c2e = b.slice(b.indexOf("function C2e(){"), b.indexOf("function H2e(){"));
+check("(b2) C2e is full-screen: fixed inset-0, 100dvh, Back to Dashboard",
+  c2e.includes('className:"fixed inset-0 w-screen bg-background font-mono"')
+  && c2e.includes('style:{height:"100dvh"}')
+  && c2e.includes('" Back to Dashboard"')
+  && c2e.includes('onClick:()=>e("/dashboard")'));
+check("(b2) C2e no longer uses the boxed calc(100dvh - 180px) container",
+  !c2e.includes('calc(100dvh - 180px)') && !c2e.includes('minHeight:"480px"'));
+check("(b2) C2e keeps in-panel V2 iframe src, loading + error states, Try again",
+  c2e.includes(`src:"${V2}"`) && c2e.includes("Loading Chat V2…")
+  && c2e.includes("Chat V2 could not be loaded") && c2e.includes('children:"Try again"'));
+check("(b2) C2e keeps the Fullscreen toggle (mirrors Slots Bxe)",
+  c2e.includes('title:o?"Exit fullscreen":"Fullscreen"') && c2e.includes('document.fullscreenElement'));
 
 // ---------- (c) auth: admin vs regular user ----------
 const admin = await login("aymen4chand@gmail.com");

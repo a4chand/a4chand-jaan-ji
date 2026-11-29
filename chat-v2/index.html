@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+<meta name="theme-color" content="#0b141a" />
+<meta name="mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<title>A4CHAND Chat V2</title>
+<link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+<div id="app">
+  <!-- Login-first gate: no separate Chat V2 login, uses the panel session -->
+  <div id="login-gate" class="gate hidden">
+    <div class="gate-card">
+      <div class="gate-logo">A4CHAND</div>
+      <h1>Chat V2</h1>
+      <p>Please login to the panel first, then open Chat V2 again.</p>
+      <button id="gate-login-btn" class="btn-primary" type="button">Go to panel login</button>
+    </div>
+  </div>
+
+  <!-- Main app -->
+  <div id="main" class="hidden">
+    <header id="topbar">
+      <div class="brand">
+        <span class="brand-mark">A4</span>
+        <span class="brand-name">A4CHAND Chat V2</span>
+        <span id="net-dot" class="net-dot online" title="Connection"></span>
+      </div>
+      <div class="top-actions">
+        <span id="backend-note" class="backend-note hidden" title="Chat V2 API not reachable — messages are kept on this device and will sync when the API is live.">offline mode</span>
+        <button id="btn-bell" class="icon-btn" type="button" aria-label="Notifications" title="Notifications">🔔<span id="bell-badge" class="mini-badge hidden">0</span></button>
+        <button id="btn-camera" class="icon-btn" type="button" aria-label="New call" title="New call">📷</button>
+        <button id="btn-menu" class="icon-btn" type="button" aria-label="Menu" title="Menu">⋮</button>
+      </div>
+    </header>
+
+    <!-- Header search (search chats) -->
+    <div id="header-search" class="header-search hidden">
+      <input id="header-search-input" type="search" placeholder="Search chats…" autocomplete="off" />
+      <button id="header-search-close" class="icon-btn" type="button" aria-label="Close search">✕</button>
+    </div>
+
+    <!-- Exact-username contact search -->
+    <div id="contact-search" class="contact-search">
+      <input id="contact-search-input" type="text" placeholder="Find contact by exact username…" autocomplete="off" autocapitalize="off" spellcheck="false" />
+      <button id="contact-search-btn" class="btn-primary" type="button">Search</button>
+    </div>
+    <div id="contact-search-result" class="contact-result hidden"></div>
+
+    <!-- Filters -->
+    <div id="filters" class="filters" role="tablist" aria-label="Chat filters">
+      <button class="chip active" data-filter="all" type="button">All</button>
+      <button class="chip" data-filter="unread" type="button">Unread</button>
+      <button class="chip" data-filter="favorites" type="button">Favorites</button>
+      <button class="chip" data-filter="groups" type="button">Groups</button>
+    </div>
+
+    <main id="views">
+      <!-- CHATS -->
+      <section id="view-chats" class="view active">
+        <div id="chat-list" class="chat-list"></div>
+        <div id="chat-list-empty" class="empty hidden">No chats yet.<br />Search an exact username above to start chatting.</div>
+      </section>
+
+      <!-- UPDATES: Status then Channels -->
+      <section id="view-updates" class="view">
+        <div class="section-title">Status <span class="section-sub">24 hours</span></div>
+        <div class="status-row">
+          <div id="my-status" class="status-item mine">
+            <div class="avatar lg">＋</div>
+            <div class="status-meta"><strong>My status</strong><span>Tap to post</span></div>
+          </div>
+          <div id="status-list" class="status-list"></div>
+        </div>
+        <div class="section-title">Channels <button id="channels-view-more" class="link-btn" type="button">View more</button></div>
+        <div id="channel-admin-box" class="channel-admin hidden">
+          <input id="channel-post-text" type="text" placeholder="Post to channel…" />
+          <button id="channel-post-btn" class="btn-primary" type="button">Post</button>
+        </div>
+        <div id="channel-list" class="channel-list"></div>
+        <div id="channel-all" class="hidden"></div>
+      </section>
+
+      <!-- COMMUNITY: placeholder only -->
+      <section id="view-community" class="view">
+        <div class="empty big">Community<br /><span>Coming soon</span></div>
+      </section>
+
+      <!-- CALLS -->
+      <section id="view-calls" class="view">
+        <div id="call-list" class="call-list"></div>
+        <div id="call-list-empty" class="empty hidden">No calls yet.</div>
+      </section>
+
+      <!-- Single chat thread -->
+      <section id="view-thread" class="view thread-view">
+        <div class="thread-head">
+          <button id="thread-back" class="icon-btn" type="button" aria-label="Back to chats">‹</button>
+          <div class="avatar" id="thread-avatar">?</div>
+          <div class="thread-peer">
+            <strong id="thread-name">—</strong>
+            <span id="thread-presence">—</span>
+          </div>
+          <button id="thread-voice-call" class="icon-btn" type="button" aria-label="Voice call" title="Voice call">📞</button>
+          <button id="thread-video-call" class="icon-btn" type="button" aria-label="Video call" title="Video call">🎥</button>
+        </div>
+        <div id="thread-body" class="thread-body"></div>
+        <div id="thread-typing" class="thread-typing hidden"></div>
+        <div class="composer">
+          <div class="composer-row">
+            <button id="btn-emoji" class="icon-btn" type="button" aria-label="Emoji">😀</button>
+            <input id="composer-input" type="text" placeholder="Message" autocomplete="off" />
+            <button id="btn-attach" class="icon-btn" type="button" aria-label="Attach">📎</button>
+            <button id="btn-camera-send" class="icon-btn" type="button" aria-label="Camera">📷</button>
+          </div>
+          <div class="composer-row2">
+            <label class="mini-toggle"><input id="opt-view-once" type="checkbox" /> View once</label>
+            <label class="mini-toggle"><input id="opt-hd" type="checkbox" checked /> HD</label>
+            <button id="btn-voice" class="icon-btn mic" type="button" aria-label="Voice message">🎙️</button>
+            <button id="btn-send" class="btn-primary round" type="button" aria-label="Send">➤</button>
+          </div>
+          <div id="emoji-keyboard" class="emoji-keyboard hidden"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom tabs -->
+    <nav id="tabs">
+      <button class="tab active" data-tab="chats" type="button"><span class="tab-ico">💬</span><span>Chats</span><span class="tab-badge hidden" id="tab-badge-chats">0</span></button>
+      <button class="tab" data-tab="updates" type="button"><span class="tab-ico">⭕</span><span>Updates</span></button>
+      <button class="tab" data-tab="community" type="button"><span class="tab-ico">👥</span><span>Community</span></button>
+      <button class="tab" data-tab="calls" type="button"><span class="tab-ico">📞</span><span>Calls</span><span class="tab-badge hidden" id="tab-badge-calls">0</span></button>
+    </nav>
+  </div>
+</div>
+
+<!-- Three-dot menu: back to panel + app actions (the ONLY way out of Chat V2) -->
+<div id="menu-sheet" class="sheet hidden" role="menu">
+  <div class="sheet-title">Back to panel</div>
+  <div id="panel-menu-list"></div>
+  <div class="sheet-sep"></div>
+  <button class="menu-item" data-act="new-group" type="button">👥 New Group</button>
+  <button class="menu-item" data-act="link-devices" type="button">🔗 Link Devices</button>
+  <button class="menu-item" data-act="read-all" type="button">✓ Read All</button>
+  <button class="menu-item" data-act="settings" type="button">⚙️ Settings</button>
+</div>
+
+<!-- Notifications (bell) list -->
+<div id="notify-sheet" class="sheet hidden">
+  <div class="sheet-title">Notifications <button id="notify-read-all" class="link-btn" type="button">Mark all read</button></div>
+  <div id="notify-list" class="notify-list"></div>
+  <div id="notify-empty" class="empty hidden">No notifications.</div>
+</div>
+
+<!-- Attach sheet -->
+<div id="attach-sheet" class="sheet hidden">
+  <div class="sheet-title">Attach</div>
+  <div class="attach-grid">
+    <button data-attach="gallery" type="button">🖼️<span>Gallery</span></button>
+    <button data-attach="camera" type="button">📷<span>Camera</span></button>
+    <button data-attach="location" type="button">📍<span>Location</span></button>
+    <button data-attach="contact" type="button">👤<span>Contact</span></button>
+    <button data-attach="document" type="button">📄<span>Document</span></button>
+    <button data-attach="audio" type="button">🎵<span>Audio</span></button>
+  </div>
+  <div class="media-opts">
+    <label>Video / audio trim (seconds)
+      <select id="opt-trim">
+        <option value="0">Full length</option>
+        <option value="15">15s</option>
+        <option value="30">30s</option>
+        <option value="60">60s</option>
+      </select>
+    </label>
+    <label>Quality
+      <select id="opt-quality">
+        <option value="hd">HD — full pixels</option>
+        <option value="sd">Lower pixels — smaller MB</option>
+      </select>
+    </label>
+    <p class="hint">View once is toggled in the composer. Trim + quality apply to the next media you send.</p>
+  </div>
+</div>
+
+<!-- Emoji picker -->
+<div id="emoji-sheet" class="sheet hidden">
+  <div class="sheet-title">Emoji</div>
+  <div id="emoji-grid" class="emoji-grid"></div>
+</div>
+
+<!-- Gifts -->
+<div id="gift-sheet" class="sheet hidden">
+  <div class="sheet-title">Send a gift</div>
+  <div id="gift-grid" class="gift-grid"></div>
+</div>
+
+<!-- Message long-press menu -->
+<div id="msg-menu" class="sheet hidden">
+  <button class="menu-item" data-msg-act="edit" type="button">✏️ Edit</button>
+  <button class="menu-item" data-msg-act="delete-me" type="button">🗑️ Delete for me</button>
+  <button class="menu-item" data-msg-act="delete-all" type="button">🗑️ Delete for everyone</button>
+  <button class="menu-item" data-msg-act="close" type="button">✕ Close</button>
+</div>
+
+<!-- Call overlay -->
+<div id="call-overlay" class="call-overlay hidden">
+  <div class="call-card">
+    <div class="avatar xl" id="call-avatar">?</div>
+    <div class="call-name" id="call-name">—</div>
+    <div class="call-state" id="call-state">Calling…</div>
+    <video id="call-remote-video" autoplay playsinline class="hidden"></video>
+    <video id="call-local-video" autoplay playsinline muted class="hidden"></video>
+    <div class="call-btns">
+      <button id="call-accept" class="btn-primary hidden" type="button">Accept</button>
+      <button id="call-decline" class="btn-danger hidden" type="button">Decline</button>
+      <button id="call-end" class="btn-danger" type="button">End call</button>
+    </div>
+  </div>
+</div>
+
+<!-- Generic modal -->
+<div id="modal" class="modal hidden">
+  <div class="modal-card">
+    <h2 id="modal-title">—</h2>
+    <div id="modal-body"></div>
+    <div class="modal-btns">
+      <button id="modal-cancel" class="btn-ghost" type="button">Cancel</button>
+      <button id="modal-ok" class="btn-primary" type="button">OK</button>
+    </div>
+  </div>
+</div>
+
+<!-- Settings sheet -->
+<div id="settings-sheet" class="sheet hidden">
+  <div class="sheet-title">Settings</div>
+  <div class="settings-form">
+    <label>Banner <input id="set-banner" type="text" placeholder="Banner text / image URL" /></label>
+    <label>Display name <input id="set-name" type="text" placeholder="Your name" /></label>
+    <label>Username <input id="set-username" type="text" placeholder="username" /></label>
+    <label>Profile photo (DP)
+      <input id="set-dp" type="file" accept="image/*" />
+    </label>
+    <p id="settings-note" class="hint"></p>
+    <div class="notify-explain">
+      <strong>Notifications</strong><br />
+      <span class="ok">✓ When your net/data is ON, new messages, calls and channel posts arrive in your phone's notification bar — even if Chat V2 is closed.</span><br />
+      <span class="warn">⚠ If the app is fully closed / force-stopped, or the phone is off, the phone can only be woken by Firebase push (FCM). That needs your Firebase setup — see FCM-SETUP.md. It is a step only you can do (Firebase console → google-services.json → send it to the agent). Nothing here claims otherwise.</span>
+    </div>
+    <button id="settings-save" class="btn-primary" type="button">Save</button>
+  </div>
+</div>
+
+<input id="file-input" type="file" class="hidden" />
+<script src="./app.js"></script>
+</body>
+</html>
