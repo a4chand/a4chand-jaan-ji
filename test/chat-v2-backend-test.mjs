@@ -303,6 +303,126 @@ r = await req("POST", `/api/chat-v2/conversations/${dmId}/read`, u1.token);
 r = await req("POST", `/api/chat-v2/conversations/${dmId}/read`, u1.token);
 check("(k) double read is harmless", r.status === 200);
 
+// ---------- (m) search: full email, local-part via q, blocked excluded ----------
+r = await req("GET", "/api/chat-v2/search?email=user1@test.local", admin.token);
+check("(m) search by full email finds user", r.status === 200 && r.json?.user?.id === u1.user.id && r.json?.user?.email === "user1@test.local", `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("GET", "/api/chat-v2/search?q=user1", admin.token);
+check("(m) search by email local-part via q finds user", r.status === 200 && r.json?.user?.id === u1.user.id, `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("GET", "/api/chat-v2/search?email=USER1@TEST.LOCAL", admin.token);
+check("(m) search by full email is case-insensitive", r.status === 200 && r.json?.user?.id === u1.user.id);
+r = await req("POST", "/api/chat-v2/block", admin.token, { userId: u2.user.id });
+check("(m) block user2 200", r.status === 200 && r.json?.blocked === true, `got ${r.status} ${r.text.slice(0, 120)}`);
+r = await req("GET", "/api/chat-v2/search?username=Test%20User%202", admin.token);
+check("(m) search excludes a user I blocked", r.status === 200 && r.json?.user === null, `got ${JSON.stringify(r.json)}`);
+r = await req("POST", "/api/chat-v2/block", admin.token, { userId: admin.user.id });
+check("(m) cannot block self: 400", r.status === 400, `got ${r.status}`);
+r = await req("POST", "/api/chat-v2/unblock", admin.token, { userId: u2.user.id });
+check("(m) unblock 200", r.status === 200 && r.json?.blocked === false, `got ${r.status}`);
+r = await req("GET", "/api/chat-v2/search?username=Test%20User%202", admin.token);
+check("(m) search finds user again after unblock", r.status === 200 && r.json?.user?.id === u2.user.id);
+
+// ---------- (n) heartbeat alias ----------
+r = await req("POST", "/api/chat-v2/heartbeat", u1.token);
+check("(n) POST /heartbeat alias 200 + online", r.status === 200 && r.json?.isOnline === true, `got ${r.status} ${r.text.slice(0, 120)}`);
+r = await req("GET", `/api/chat-v2/presence/${u1.user.id}`, admin.token);
+check("(n) presence online after /heartbeat", r.status === 200 && r.json?.isOnline === true, `got ${JSON.stringify(r.json)}`);
+
+// ---------- (o) pending notifications: only mine, unread only ----------
+const u1All = await notifs(u1.token);
+const u1UnreadIds = new Set(u1All.notifications.filter((n) => !n.isRead).map((n) => n.id));
+r = await req("GET", "/api/notifications/pending", u1.token);
+const pend = r.json?.pending || [];
+const pendShapeOk = pend.every((n) => ["id", "title", "body", "actorName", "createdAt", "section", "refType", "refId", "isRead"].every((k) => k in n));
+check("(o) pending: only my unread, right shape", r.status === 200 && Array.isArray(pend) && pend.length === u1UnreadIds.size && pend.every((n) => n.isRead === false && u1UnreadIds.has(n.id)) && pendShapeOk, `got ${r.status} len=${pend.length} unread=${u1UnreadIds.size}`);
+const u2Pend = await req("GET", "/api/notifications/pending", u2.token);
+const u2PendIds = new Set((u2Pend.json?.pending || []).map((n) => n.id));
+check("(o) pending: no other user's notifications leak in", [...u1UnreadIds].every((id) => !u2PendIds.has(id)), `overlap=${[...u1UnreadIds].filter((id) => u2PendIds.has(id))}`);
+const newestFirst = pend.every((n, i) => i === 0 || new Date(pend[i - 1].createdAt) >= new Date(n.createdAt));
+check("(o) pending: newest first", newestFirst);
+
+// ---------- (p) contacts rename ----------
+r = await req("POST", `/api/chat-v2/contacts/${u1.user.id}`, admin.token, { name: "Bestie One" });
+check("(p) rename contact 200", r.status === 200 && r.json?.customName === "Bestie One" && r.json?.name === "Bestie One", `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("GET", "/api/chat-v2/contacts", admin.token);
+check("(p) contacts list shows custom name", r.status === 200 && r.json?.some((c) => c.peerId === u1.user.id && c.customName === "Bestie One" && c.username === "Test User 1"), `got ${r.status} ${r.text.slice(0, 200)}`);
+r = await req("GET", "/api/chat-v2/conversations", admin.token);
+const dmShape = r.json?.find((c) => c.id === dmId);
+check("(p) conversation peer display uses custom name", dmShape?.peer?.name === "Bestie One" && dmShape?.peer?.peerName === "Test User 1" && dmShape?.peer?.customName === "Bestie One", `got ${JSON.stringify(dmShape?.peer)}`);
+r = await req("POST", `/api/chat-v2/contacts/${u1.user.id}`, admin.token, { name: "" });
+check("(p) clear custom name 200", r.status === 200 && r.json?.customName === "" && r.json?.name === "Test User 1", `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("GET", "/api/chat-v2/conversations", admin.token);
+const dmShape2 = r.json?.find((c) => c.id === dmId);
+check("(p) clear restores panel name", dmShape2?.peer?.name === "Test User 1" && dmShape2?.peer?.customName === null, `got ${JSON.stringify(dmShape2?.peer)}`);
+
+// ---------- (q) block enforcement ----------
+r = await req("POST", "/api/chat-v2/block", admin.token, { userId: u2.user.id });
+check("(q) block 200", r.status === 200, `got ${r.status}`);
+r = await req("GET", "/api/chat-v2/blocked", admin.token);
+check("(q) blocked list has user2", r.status === 200 && r.json?.some((b) => b.userId === u2.user.id && b.username === "Test User 2" && b.email === "user2@test.local"), `got ${r.status} ${r.text.slice(0, 200)}`);
+r = await req("POST", "/api/chat-v2/conversations", admin.token, { username: "Test User 2" });
+check("(q) DM create to blocked user: 403", r.status === 403, `got ${r.status}`);
+r = await req("POST", `/api/chat-v2/conversations/${dm2Id}/messages`, admin.token, { body: "blocked?" });
+check("(q) message send to blocked user: 403", r.status === 403, `got ${r.status}`);
+r = await req("GET", "/api/chat-v2/conversations", admin.token);
+check("(q) conversations list hides blocked DM", r.status === 200 && !r.json?.some((c) => c.id === dm2Id), `got ids=${r.json?.map((c) => c.id)}`);
+r = await req("POST", "/api/chat-v2/unblock", admin.token, { userId: u2.user.id });
+check("(q) unblock restores", r.status === 200, `got ${r.status}`);
+r = await req("POST", "/api/chat-v2/conversations", admin.token, { username: "Test User 2" });
+check("(q) DM create works again after unblock", r.status === 200 && r.json?.id === dm2Id, `got ${r.status} id=${r.json?.id}`);
+r = await req("POST", `/api/chat-v2/conversations/${dm2Id}/messages`, admin.token, { body: "unblocked again" });
+check("(q) message send works again after unblock", r.status === 201, `got ${r.status}`);
+
+// ---------- (r) pin ----------
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/pin`, admin.token, { pinned: true });
+check("(r) pin on 200", r.status === 200 && r.json?.pinned === true, `got ${r.status} ${r.text.slice(0, 120)}`);
+r = await req("GET", "/api/chat-v2/conversations", admin.token);
+check("(r) pinned conversation sorts first", r.status === 200 && r.json?.[0]?.id === dmId && r.json?.[0]?.isPinned === true, `got first=${r.json?.[0]?.id} pinned=${r.json?.[0]?.isPinned}`);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/pin`, admin.token, {});
+check("(r) pin toggle (omitted) turns off", r.status === 200 && r.json?.pinned === false, `got ${r.status} ${r.text.slice(0, 120)}`);
+r = await req("GET", "/api/chat-v2/conversations", admin.token);
+check("(r) unpinned: id-desc order restored, isPinned false", r.status === 200 && r.json?.[0]?.id === groupId && r.json?.find((c) => c.id === dmId)?.isPinned === false, `got first=${r.json?.[0]?.id}`);
+
+// ---------- (s) delete chat (my membership only) ----------
+r = await req("DELETE", `/api/chat-v2/conversations/${dm2Id}`, admin.token);
+check("(s) DELETE my membership 200", r.status === 200 && r.json?.ok === true, `got ${r.status} ${r.text.slice(0, 120)}`);
+r = await req("GET", "/api/chat-v2/conversations", admin.token);
+check("(s) my list loses the chat", r.status === 200 && !r.json?.some((c) => c.id === dm2Id), `got ids=${r.json?.map((c) => c.id)}`);
+r = await req("GET", "/api/chat-v2/conversations", u2.token);
+check("(s) peer keeps the chat", r.status === 200 && r.json?.some((c) => c.id === dm2Id), `got ids=${r.json?.map((c) => c.id)}`);
+r = await req("DELETE", `/api/chat-v2/conversations/${dm2Id}`, admin.token);
+check("(s) second DELETE 404", r.status === 404, `got ${r.status}`);
+r = await req("DELETE", "/api/chat-v2/conversations/999999", admin.token);
+check("(s) DELETE unknown conversation 404", r.status === 404, `got ${r.status}`);
+
+// ---------- (t) group edit + create extras ----------
+r = await req("PATCH", `/api/chat-v2/conversations/${groupId}`, admin.token, { title: "Renamed Group", bio: "hello bio" });
+check("(t) PATCH group as creator 200", r.status === 200 && r.json?.title === "Renamed Group" && r.json?.bio === "hello bio", `got ${r.status} ${r.text.slice(0, 200)}`);
+r = await req("PATCH", `/api/chat-v2/conversations/${groupId}`, u1.token, { title: "Hijack" });
+check("(t) PATCH group as non-creator member: 403", r.status === 403, `got ${r.status}`);
+r = await req("PATCH", `/api/chat-v2/conversations/${dmId}`, admin.token, { title: "Nope" });
+check("(t) PATCH a DM: 400", r.status === 400, `got ${r.status}`);
+r = await req("POST", "/api/chat-v2/conversations", admin.token, { type: "group", title: "Bio Group", usernames: ["Test User 1"], bio: "group bio", dpUrl: "https://example.com/dp.png" });
+check("(t) group create with bio/dpUrl stored", r.status === 201 && r.json?.bio === "group bio" && r.json?.dpUrl === "https://example.com/dp.png", `got ${r.status} ${r.text.slice(0, 200)}`);
+const group2Id = r.json?.id;
+r = await req("GET", "/api/chat-v2/conversations", admin.token);
+check("(t) bio/dpUrl survive in shaped conversation", r.json?.find((c) => c.id === group2Id)?.bio === "group bio" && r.json?.find((c) => c.id === group2Id)?.dpUrl === "https://example.com/dp.png");
+
+// ---------- (u) per-user isolation ----------
+r = await req("GET", "/api/chat-v2/conversations", u2.token);
+const u2Ids = (r.json || []).map((c) => c.id);
+check("(u) user2 list: only their own chats", r.status === 200 && u2Ids.includes(dm2Id) && u2Ids.includes(groupId) && !u2Ids.includes(dmId) && !u2Ids.includes(group2Id), `got ids=${u2Ids}`);
+check("(u) user2 list: every chat actually includes user2", (r.json || []).every((c) => c.members?.some((m) => m.id === u2.user.id)), `got ${JSON.stringify((r.json || []).map((c) => c.id))}`);
+r = await req("GET", `/api/chat-v2/conversations/${dmId}/messages`, u2.token);
+check("(u) user2 cannot read admin↔u1 DM: 403", r.status === 403, `got ${r.status}`);
+
+// ---------- (v) status caption-only ----------
+r = await req("POST", "/api/chat-v2/status", u1.token, { caption: "text only status" });
+check("(v) status caption-only 201", r.status === 201 && r.json?.caption === "text only status" && (r.json?.mediaUrl === null || r.json?.mediaUrl === undefined), `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("POST", "/api/chat-v2/status", u1.token, {});
+check("(v) status with neither caption nor media: 400", r.status === 400, `got ${r.status}`);
+r = await req("GET", "/api/chat-v2/status", admin.token);
+check("(v) status list shows caption-only post", r.status === 200 && r.json?.some((s) => s.caption === "text only status"));
+
 // ---------- (l) FCM unconfigured: server logged it once, never threw ----------
 await new Promise((r) => setTimeout(r, 300));
 let log = "";

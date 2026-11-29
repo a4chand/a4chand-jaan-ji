@@ -73117,6 +73117,18 @@ var notifications_default = (() => {
       res.status(500).json({ error: "Could not load notifications" });
     }
   });
+  // GET /pending — only MY unread panel_notifications, newest first, max 50.
+  // This is the Chat V2 pending queue (offline delivery path).
+  router.get("/pending", requireAuth, async (req, res) => {
+    try {
+      const user = req.user;
+      const rows = await db.select().from(panelNotificationsTable).where(and(eq(panelNotificationsTable.recipientUserId, user.id), eq(panelNotificationsTable.isRead, false))).orderBy(desc(panelNotificationsTable.createdAt), desc(panelNotificationsTable.id)).limit(50);
+      res.json({ pending: rows.map(toPublicNotification) });
+    } catch (err) {
+      logger.error({ err }, "Failed to list pending notifications");
+      res.status(500).json({ error: "Could not load pending notifications" });
+    }
+  });
   router.post("/read-all", requireAuth, async (req, res) => {
     try {
       const user = req.user;
@@ -73169,6 +73181,8 @@ var chatV2ConversationsTable = pgTable("chat_v2_conversations", {
   id: serial("id").primaryKey(),
   type: text("type").notNull().default("dm"),
   title: text("title"),
+  bio: text("bio"),
+  dpUrl: text("dp_url"),
   createdBy: integer("created_by"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
 });
@@ -73254,6 +73268,25 @@ var chatV2PresenceTable = pgTable("chat_v2_presence", {
   lastSeen: timestamp("last_seen", { withTimezone: true }).notNull().defaultNow(),
   isOnline: boolean("is_online").notNull().default(false)
 });
+var chatV2ContactsTable = pgTable("chat_v2_contacts", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id").notNull(),
+  peerId: integer("peer_id").notNull(),
+  customName: text("custom_name").notNull().default(""),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+var chatV2BlocksTable = pgTable("chat_v2_blocks", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id").notNull(),
+  blockedUserId: integer("blocked_user_id").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
+var chatV2PinsTable = pgTable("chat_v2_pins", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id").notNull(),
+  conversationId: integer("conversation_id").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow()
+});
 async function ensureChatV2() {
   try {
     await db.execute(sql`
@@ -73261,9 +73294,13 @@ async function ensureChatV2() {
           "id" serial PRIMARY KEY NOT NULL,
           "type" text DEFAULT 'dm' NOT NULL,
           "title" text,
+          "bio" text,
+          "dp_url" text,
           "created_by" integer,
           "created_at" timestamp with time zone DEFAULT now() NOT NULL
         )`);
+    await db.execute(sql`ALTER TABLE "chat_v2_conversations" ADD COLUMN IF NOT EXISTS "bio" text`);
+    await db.execute(sql`ALTER TABLE "chat_v2_conversations" ADD COLUMN IF NOT EXISTS "dp_url" text`);
     await db.execute(sql`
         CREATE TABLE IF NOT EXISTS "chat_v2_conversation_members" (
           "id" serial PRIMARY KEY NOT NULL,
@@ -73359,6 +73396,31 @@ async function ensureChatV2() {
           "user_id" integer PRIMARY KEY NOT NULL,
           "last_seen" timestamp with time zone DEFAULT now() NOT NULL,
           "is_online" boolean DEFAULT false NOT NULL
+        )`);
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "chat_v2_contacts" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "user_id" integer NOT NULL,
+          "peer_id" integer NOT NULL,
+          "custom_name" text DEFAULT '' NOT NULL,
+          "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+          UNIQUE ("user_id", "peer_id")
+        )`);
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "chat_v2_blocks" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "user_id" integer NOT NULL,
+          "blocked_user_id" integer NOT NULL,
+          "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+          UNIQUE ("user_id", "blocked_user_id")
+        )`);
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "chat_v2_pins" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "user_id" integer NOT NULL,
+          "conversation_id" integer NOT NULL,
+          "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+          UNIQUE ("user_id", "conversation_id")
         )`);
     const [admin] = await db.select({ id: usersTable.id }).from(usersTable).where(eq(usersTable.email, MAIN_ADMIN_EMAIL)).limit(1);
     const [existingChannel] = await db.select().from(chatV2ChannelsTable).where(eq(chatV2ChannelsTable.name, "A4CHAND Channel")).limit(1);
@@ -73469,8 +73531,29 @@ async function chatV2FindUserByUsernameExact(username) {
   if (!q) return null;
   const [byName] = await db.select().from(usersTable).where(sql`lower(${usersTable.name}) = ${q}`).limit(1);
   if (byName) return byName;
+  const [byEmail] = await db.select().from(usersTable).where(sql`lower(${usersTable.email}) = ${q}`).limit(1);
+  if (byEmail) return byEmail;
   const [byLocal] = await db.select().from(usersTable).where(sql`lower(split_part(${usersTable.email}, '@', 1)) = ${q}`).limit(1);
   return byLocal || null;
+}
+// Block helpers: a block is one-directional (blocker -> blocked), but DM
+// create / message send treat either direction as a wall.
+async function chatV2BlockedIdsByMe(userId) {
+  const rows = await db.select().from(chatV2BlocksTable).where(eq(chatV2BlocksTable.userId, userId));
+  return new Set(rows.map((r) => r.blockedUserId));
+}
+async function chatV2IsBlockedEitherWay(aId, bId) {
+  const rows = await db.select().from(chatV2BlocksTable).where(or(and(eq(chatV2BlocksTable.userId, aId), eq(chatV2BlocksTable.blockedUserId, bId)), and(eq(chatV2BlocksTable.userId, bId), eq(chatV2BlocksTable.blockedUserId, aId)))).limit(1);
+  return rows.length > 0;
+}
+async function chatV2CustomName(meId, peerId) {
+  const [row] = await db.select().from(chatV2ContactsTable).where(and(eq(chatV2ContactsTable.userId, meId), eq(chatV2ContactsTable.peerId, peerId))).limit(1);
+  const name = row?.customName ? String(row.customName).trim() : "";
+  return name || null;
+}
+async function chatV2IsPinned(meId, conversationId) {
+  const [row] = await db.select().from(chatV2PinsTable).where(and(eq(chatV2PinsTable.userId, meId), eq(chatV2PinsTable.conversationId, conversationId))).limit(1);
+  return !!row;
 }
 function chatV2ParseMentions(body) {
   const names = new Set();
@@ -73597,23 +73680,28 @@ async function chatV2ShapeConversation(conv, me) {
   const [last] = await db.select().from(chatV2MessagesTable).where(and(eq(chatV2MessagesTable.conversationId, conv.id), eq(chatV2MessagesTable.deletedForEveryone, false))).orderBy(desc(chatV2MessagesTable.id)).limit(1);
   const unread = await chatV2UnreadCounts(me.id);
   const [fav] = await db.select().from(chatV2FavoritesTable).where(and(eq(chatV2FavoritesTable.userId, me.id), eq(chatV2FavoritesTable.conversationId, conv.id))).limit(1);
+  const isPinned = await chatV2IsPinned(me.id, conv.id);
   let peer = null;
   if (conv.type === "dm") {
     const peerId = memberIds.find((id) => id !== me.id);
     const peerUser = peerId ? userById.get(peerId) : null;
     const presence = peerId ? await chatV2PresenceMap([peerId]) : new Map();
     const p = peerId ? presence.get(peerId) : null;
-    peer = peerUser ? { ...chatV2PublicUser(peerUser), lastSeen: p?.lastSeen || null, isOnline: !!p?.isOnline } : null;
+    const customName = peerId ? await chatV2CustomName(me.id, peerId) : null;
+    peer = peerUser ? { ...chatV2PublicUser(peerUser), name: customName || peerUser.name, peerName: peerUser.name, customName: customName || null, lastSeen: p?.lastSeen || null, isOnline: !!p?.isOnline } : null;
   }
   return {
     id: conv.id,
     type: conv.type,
     title: conv.title || null,
+    bio: conv.bio || null,
+    dpUrl: conv.dpUrl || null,
     peer,
     members: members.map((m) => ({ ...(chatV2PublicUser(userById.get(m.userId)) || { id: m.userId, username: "", name: "" }), role: m.role })),
     lastMessage: last ? { id: last.id, body: last.body || "", mediaType: last.mediaType, senderId: last.senderId, senderName: userById.get(last.senderId)?.name || "", createdAt: last.createdAt } : null,
     unreadCount: unread.get(conv.id) || 0,
     isFavorite: !!fav,
+    isPinned,
     createdAt: conv.createdAt
   };
 }
@@ -73634,6 +73722,13 @@ async function chatV2SendMessage(conversation, sender, input) {
   if (replyTo) {
     const [target] = await db.select().from(chatV2MessagesTable).where(and(eq(chatV2MessagesTable.id, replyTo), eq(chatV2MessagesTable.conversationId, conversation.id)));
     if (!target) throw chatV2HttpError(400, "Reply target not found in this conversation");
+  }
+  // Block wall: sending fails when the sender blocked any recipient, or any
+  // recipient blocked the sender (either direction blocks the message).
+  const memberRows = await chatV2ConversationMembers(conversation.id);
+  for (const m of memberRows) {
+    if (m.userId === sender.id) continue;
+    if (await chatV2IsBlockedEitherWay(sender.id, m.userId)) throw chatV2HttpError(403, "You cannot message this user");
   }
   const [row] = await db.insert(chatV2MessagesTable).values({
     conversationId: conversation.id,
@@ -73797,18 +73892,26 @@ var chatV2_default = (() => {
     const u = req.user;
     res.json({ ...chatV2PublicUser(u), isMainAdmin: isMainAdminUser(u), usernameIsPanelName: true });
   });
-  // GET /search?username= — EXACT username only (users.name, or the email
-  // local-part before '@', case-insensitive). At most ONE match; unknown or
-  // partial names return {user:null}. No endpoint lists users.
+  // GET /search?username= (also ?q= / ?email=) — EXACT match only: panel
+  // users.name, full email, or the email local-part before '@',
+  // case-insensitive. At most ONE match; unknown or partial names return
+  // {user:null}. Users I blocked are never returned. No endpoint lists users.
   router.get("/search", requireAuth, async (req, res) => {
     try {
-      const username = typeof req.query.username === "string" ? req.query.username.trim() : "";
-      if (!username) {
+      const q = ["username", "q", "email"].map((k) => (typeof req.query[k] === "string" ? req.query[k].trim() : "")).find((v) => v) || "";
+      if (!q) {
         res.status(400).json({ error: "username query is required" });
         return;
       }
-      const found = await chatV2FindUserByUsernameExact(username);
-      res.json({ user: found ? { id: found.id, username: found.name, name: found.name } : null });
+      const found = await chatV2FindUserByUsernameExact(q);
+      if (found) {
+        const blocked = await chatV2BlockedIdsByMe(req.user.id);
+        if (blocked.has(found.id)) {
+          res.json({ user: null });
+          return;
+        }
+      }
+      res.json({ user: found ? { id: found.id, username: found.name, name: found.name, email: found.email } : null });
     } catch (err) {
       logger.error({ err }, "Chat V2 search failed");
       res.status(500).json({ error: "Search failed" });
@@ -73834,6 +73937,10 @@ var chatV2_default = (() => {
         }
         if (peer.id === me.id) {
           res.status(400).json({ error: "Cannot start a conversation with yourself" });
+          return;
+        }
+        if (await chatV2IsBlockedEitherWay(me.id, peer.id)) {
+          res.status(403).json({ error: "You cannot message this user" });
           return;
         }
         const existing = await chatV2FindDm(me.id, peer.id);
@@ -73872,7 +73979,9 @@ var chatV2_default = (() => {
         res.status(400).json({ error: "A group needs at least one other member" });
         return;
       }
-      const [conv] = await db.insert(chatV2ConversationsTable).values({ type: "group", title, createdBy: me.id }).returning();
+      const bio = typeof req.body?.bio === "string" ? req.body.bio.trim() : null;
+      const dpUrl = typeof req.body?.dpUrl === "string" ? req.body.dpUrl.trim() : null;
+      const [conv] = await db.insert(chatV2ConversationsTable).values({ type: "group", title, bio: bio || null, dpUrl: dpUrl || null, createdBy: me.id }).returning();
       await db.insert(chatV2ConversationMembersTable).values(memberIds.map((id) => ({ conversationId: conv.id, userId: id, role: id === me.id ? "admin" : "member" })));
       res.status(201).json(await chatV2ShapeConversation(conv, me));
     } catch (err) {
@@ -73882,6 +73991,8 @@ var chatV2_default = (() => {
   });
   // GET /conversations — only mine, with per-conversation unread count,
   // last-message preview and the DM peer's last-seen / online state.
+  // DMs whose peer I blocked are hidden; pinned conversations sort first,
+  // then by id desc.
   router.get("/conversations", requireAuth, async (req, res) => {
     try {
       const me = req.user;
@@ -73892,8 +74003,25 @@ var chatV2_default = (() => {
         return;
       }
       const convs = await db.select().from(chatV2ConversationsTable).where(inArray(chatV2ConversationsTable.id, convIds)).orderBy(desc(chatV2ConversationsTable.id));
+      const blocked = await chatV2BlockedIdsByMe(me.id);
+      const pins = await db.select().from(chatV2PinsTable).where(eq(chatV2PinsTable.userId, me.id));
+      const pinnedIds = new Set(pins.map((p) => p.conversationId));
+      const visible = [];
+      for (const conv of convs) {
+        if (conv.type === "dm") {
+          const members = await chatV2ConversationMembers(conv.id);
+          const peerId = members.map((m) => m.userId).find((id) => id !== me.id);
+          if (peerId && blocked.has(peerId)) continue;
+        }
+        visible.push(conv);
+      }
+      visible.sort((a, b) => {
+        const pa = pinnedIds.has(a.id) ? 0 : 1;
+        const pb = pinnedIds.has(b.id) ? 0 : 1;
+        return pa - pb || b.id - a.id;
+      });
       const out = [];
-      for (const conv of convs) out.push(await chatV2ShapeConversation(conv, me));
+      for (const conv of visible) out.push(await chatV2ShapeConversation(conv, me));
       res.json(out);
     } catch (err) {
       logger.error({ err }, "Failed to list Chat V2 conversations");
@@ -74192,6 +74320,223 @@ var chatV2_default = (() => {
       res.status(500).json({ error: "Could not update favorite" });
     }
   });
+  // GET /contacts — my renamed DM peers.
+  router.get("/contacts", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const rows = await db.select().from(chatV2ContactsTable).where(eq(chatV2ContactsTable.userId, me.id)).orderBy(asc(chatV2ContactsTable.id));
+      const peerIds = rows.map((r) => r.peerId);
+      const users = peerIds.length ? await db.select().from(usersTable).where(inArray(usersTable.id, peerIds)) : [];
+      const userById = new Map(users.map((u) => [u.id, u]));
+      res.json(rows.filter((r) => userById.has(r.peerId)).map((r) => {
+        const u = userById.get(r.peerId);
+        const customName = r.customName ? String(r.customName).trim() : "";
+        return { peerId: r.peerId, username: u.name, name: customName || u.name, email: u.email, customName };
+      }));
+    } catch (err) {
+      logger.error({ err }, "Failed to list Chat V2 contacts");
+      res.status(500).json({ error: "Could not load contacts" });
+    }
+  });
+  // POST /contacts/:peerId {name} — save my custom name for that peer
+  // (empty string clears it).
+  router.post("/contacts/:peerId", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const peerId = Number(req.params.peerId);
+      if (!Number.isSafeInteger(peerId) || peerId <= 0) {
+        res.status(404).json({ error: "User not found" });
+        return;
+      }
+      if (peerId === me.id) {
+        res.status(400).json({ error: "Cannot rename yourself" });
+        return;
+      }
+      const [peer] = await db.select().from(usersTable).where(eq(usersTable.id, peerId)).limit(1);
+      if (!peer) {
+        res.status(404).json({ error: "User not found" });
+        return;
+      }
+      const name = typeof req.body?.name === "string" ? req.body.name.trim().slice(0, 100) : "";
+      const [existing] = await db.select().from(chatV2ContactsTable).where(and(eq(chatV2ContactsTable.userId, me.id), eq(chatV2ContactsTable.peerId, peerId))).limit(1);
+      if (!name) {
+        if (existing) await db.delete(chatV2ContactsTable).where(eq(chatV2ContactsTable.id, existing.id));
+      } else if (existing) {
+        await db.update(chatV2ContactsTable).set({ customName: name }).where(eq(chatV2ContactsTable.id, existing.id));
+      } else {
+        await db.insert(chatV2ContactsTable).values({ userId: me.id, peerId, customName: name }).onConflictDoNothing();
+      }
+      res.json({ peerId, username: peer.name, name: name || peer.name, email: peer.email, customName: name });
+    } catch (err) {
+      logger.error({ err }, "Failed to save Chat V2 contact name");
+      res.status(500).json({ error: "Could not save contact name" });
+    }
+  });
+  // POST /block {userId} — block a user (cannot block self).
+  router.post("/block", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const userId = Number(req.body?.userId);
+      if (!Number.isSafeInteger(userId) || userId <= 0) {
+        res.status(400).json({ error: "userId is required" });
+        return;
+      }
+      if (userId === me.id) {
+        res.status(400).json({ error: "Cannot block yourself" });
+        return;
+      }
+      const [target] = await db.select().from(usersTable).where(eq(usersTable.id, userId)).limit(1);
+      if (!target) {
+        res.status(404).json({ error: "User not found" });
+        return;
+      }
+      await db.insert(chatV2BlocksTable).values({ userId: me.id, blockedUserId: userId }).onConflictDoNothing();
+      res.json({ ok: true, blocked: true, userId });
+    } catch (err) {
+      logger.error({ err }, "Failed to block Chat V2 user");
+      res.status(500).json({ error: "Could not block user" });
+    }
+  });
+  // POST /unblock {userId}
+  router.post("/unblock", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const userId = Number(req.body?.userId);
+      if (!Number.isSafeInteger(userId) || userId <= 0) {
+        res.status(400).json({ error: "userId is required" });
+        return;
+      }
+      await db.delete(chatV2BlocksTable).where(and(eq(chatV2BlocksTable.userId, me.id), eq(chatV2BlocksTable.blockedUserId, userId)));
+      res.json({ ok: true, blocked: false, userId });
+    } catch (err) {
+      logger.error({ err }, "Failed to unblock Chat V2 user");
+      res.status(500).json({ error: "Could not unblock user" });
+    }
+  });
+  // GET /blocked — users I blocked.
+  router.get("/blocked", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const rows = await db.select().from(chatV2BlocksTable).where(eq(chatV2BlocksTable.userId, me.id)).orderBy(asc(chatV2BlocksTable.id));
+      const ids = rows.map((r) => r.blockedUserId);
+      const users = ids.length ? await db.select().from(usersTable).where(inArray(usersTable.id, ids)) : [];
+      const userById = new Map(users.map((u) => [u.id, u]));
+      res.json(rows.filter((r) => userById.has(r.blockedUserId)).map((r) => {
+        const u = userById.get(r.blockedUserId);
+        return { userId: r.blockedUserId, username: u.name, name: u.name, email: u.email };
+      }));
+    } catch (err) {
+      logger.error({ err }, "Failed to list Chat V2 blocked users");
+      res.status(500).json({ error: "Could not load blocked users" });
+    }
+  });
+  // POST /conversations/:id/pin {pinned:boolean} — toggle when omitted.
+  router.post("/conversations/:id/pin", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const convId = Number(req.params.id);
+      if (!Number.isSafeInteger(convId) || convId <= 0) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const [conv] = await db.select().from(chatV2ConversationsTable).where(eq(chatV2ConversationsTable.id, convId));
+      if (!conv) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const members = await chatV2ConversationMembers(convId);
+      if (!members.some((m) => m.userId === me.id)) {
+        res.status(403).json({ error: "Not a member of this conversation" });
+        return;
+      }
+      const [existing] = await db.select().from(chatV2PinsTable).where(and(eq(chatV2PinsTable.userId, me.id), eq(chatV2PinsTable.conversationId, convId))).limit(1);
+      const want = typeof req.body?.pinned === "boolean" ? req.body.pinned : !existing;
+      if (want && !existing) {
+        await db.insert(chatV2PinsTable).values({ userId: me.id, conversationId: convId }).onConflictDoNothing();
+      } else if (!want && existing) {
+        await db.delete(chatV2PinsTable).where(eq(chatV2PinsTable.id, existing.id));
+      }
+      res.json({ conversationId: convId, pinned: want });
+    } catch (err) {
+      logger.error({ err }, "Failed to toggle Chat V2 pin");
+      res.status(500).json({ error: "Could not update pin" });
+    }
+  });
+  // DELETE /conversations/:id — removes MY membership only; the other side
+  // keeps the chat and its messages. A conversation I have no membership in
+  // is unknown to me (404), so deleting twice yields 404 the second time.
+  router.delete("/conversations/:id", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const convId = Number(req.params.id);
+      if (!Number.isSafeInteger(convId) || convId <= 0) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const [conv] = await db.select().from(chatV2ConversationsTable).where(eq(chatV2ConversationsTable.id, convId));
+      if (!conv) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const members = await chatV2ConversationMembers(convId);
+      const mine = members.find((m) => m.userId === me.id);
+      if (!mine) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      await db.delete(chatV2ConversationMembersTable).where(eq(chatV2ConversationMembersTable.id, mine.id));
+      await db.delete(chatV2PinsTable).where(and(eq(chatV2PinsTable.userId, me.id), eq(chatV2PinsTable.conversationId, convId)));
+      await db.delete(chatV2FavoritesTable).where(and(eq(chatV2FavoritesTable.userId, me.id), eq(chatV2FavoritesTable.conversationId, convId)));
+      res.json({ ok: true, conversationId: convId });
+    } catch (err) {
+      logger.error({ err }, "Failed to delete Chat V2 conversation");
+      res.status(500).json({ error: "Could not delete conversation" });
+    }
+  });
+  // PATCH /conversations/:id {title?, bio?, dpUrl?} — groups only, only the
+  // creator or a member with role admin. Returns the shaped conversation.
+  router.patch("/conversations/:id", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const convId = Number(req.params.id);
+      if (!Number.isSafeInteger(convId) || convId <= 0) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const [conv] = await db.select().from(chatV2ConversationsTable).where(eq(chatV2ConversationsTable.id, convId));
+      if (!conv) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      if (conv.type !== "group") {
+        res.status(400).json({ error: "Only groups can be edited" });
+        return;
+      }
+      const members = await chatV2ConversationMembers(convId);
+      const mine = members.find((m) => m.userId === me.id);
+      if (!mine) {
+        res.status(403).json({ error: "Not a member of this conversation" });
+        return;
+      }
+      if (conv.createdBy !== me.id && mine.role !== "admin") {
+        res.status(403).json({ error: "Only the group creator or an admin can edit this group" });
+        return;
+      }
+      const patch = {};
+      if (typeof req.body?.title === "string" && req.body.title.trim()) patch.title = req.body.title.trim().slice(0, 200);
+      if (typeof req.body?.bio === "string") patch.bio = req.body.bio.trim().slice(0, 500) || null;
+      if (typeof req.body?.dpUrl === "string") patch.dpUrl = req.body.dpUrl.trim().slice(0, 1000) || null;
+      if (!Object.keys(patch).length) {
+        res.status(400).json({ error: "Nothing to update" });
+        return;
+      }
+      const [updated] = await db.update(chatV2ConversationsTable).set(patch).where(eq(chatV2ConversationsTable.id, convId)).returning();
+      res.json(await chatV2ShapeConversation(updated, me));
+    } catch (err) {
+      logger.error({ err }, "Failed to edit Chat V2 conversation");
+      res.status(500).json({ error: "Could not edit conversation" });
+    }
+  });
   // GET /unread — Chat V2 unread counts ONLY (per-conversation + total).
   // This is the Chat V2 badge source; panel-section badges were deliberately
   // NOT added (the panel must not change).
@@ -74228,13 +74573,13 @@ var chatV2_default = (() => {
       const user = req.user;
       const mediaUrl = typeof req.body?.mediaUrl === "string" ? req.body.mediaUrl.trim() : "";
       const caption = typeof req.body?.caption === "string" ? req.body.caption.trim() : "";
-      if (!mediaUrl) {
-        res.status(400).json({ error: "mediaUrl is required" });
+      if (!mediaUrl && !caption) {
+        res.status(400).json({ error: "caption or mediaUrl is required" });
         return;
       }
       const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-      const [row] = await db.insert(chatV2StatusTable).values({ userId: user.id, mediaUrl, caption, expiresAt }).returning();
-      res.status(201).json({ id: row.id, userId: row.userId, username: user.name, mediaUrl: row.mediaUrl, caption: row.caption, expiresAt: row.expiresAt, createdAt: row.createdAt });
+      const [row] = await db.insert(chatV2StatusTable).values({ userId: user.id, mediaUrl: mediaUrl || null, caption, expiresAt }).returning();
+      res.status(201).json({ id: row.id, userId: row.userId, username: user.name, mediaUrl: row.mediaUrl || null, caption: row.caption, expiresAt: row.expiresAt, createdAt: row.createdAt });
     } catch (err) {
       logger.error({ err }, "Failed to post Chat V2 status");
       res.status(500).json({ error: "Could not post status" });
@@ -74355,7 +74700,9 @@ var chatV2_default = (() => {
     }
   });
   // POST /presence/heartbeat — updates last_seen / is_online.
-  router.post("/presence/heartbeat", requireAuth, async (req, res) => {
+  // POST /heartbeat is the same handler (alias: the old frontend called
+  // /heartbeat and a 404 there flipped the whole app offline).
+  const chatV2Heartbeat = async (req, res) => {
     try {
       const me = req.user;
       const now = new Date();
@@ -74368,7 +74715,9 @@ var chatV2_default = (() => {
       logger.error({ err }, "Failed to update Chat V2 presence");
       res.status(500).json({ error: "Could not update presence" });
     }
-  });
+  };
+  router.post("/presence/heartbeat", requireAuth, chatV2Heartbeat);
+  router.post("/heartbeat", requireAuth, chatV2Heartbeat);
   // POST /push/subscribe — upsert this device's FCM token.
   router.post("/push/subscribe", requireAuth, async (req, res) => {
     try {

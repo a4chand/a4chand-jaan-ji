@@ -25,28 +25,35 @@
   <!-- Main app -->
   <div id="main" class="hidden">
     <header id="topbar">
+      <button id="btn-hamburger" class="hamburger" type="button" aria-label="Menu" title="Menu">☰</button>
       <div class="brand">
-        <span class="brand-mark">A4</span>
-        <span class="brand-name">A4CHAND Chat V2</span>
+        <div class="avatar sm" id="my-avatar">?</div>
+        <div class="brand-text">
+          <span class="brand-name">A4CHAND Chat V2</span>
+          <span id="my-presence" class="my-presence">offline</span>
+        </div>
         <span id="net-dot" class="net-dot online" title="Connection"></span>
       </div>
       <div class="top-actions">
         <span id="backend-note" class="backend-note hidden" title="Chat V2 API not reachable — messages are kept on this device and will sync when the API is live.">offline mode</span>
-        <button id="btn-bell" class="icon-btn" type="button" aria-label="Notifications" title="Notifications">🔔<span id="bell-badge" class="mini-badge hidden">0</span></button>
         <button id="btn-camera" class="icon-btn" type="button" aria-label="New call" title="New call">📷</button>
-        <button id="btn-menu" class="icon-btn" type="button" aria-label="Menu" title="Menu">⋮</button>
       </div>
     </header>
 
-    <!-- Header search (search chats) -->
-    <div id="header-search" class="header-search hidden">
-      <input id="header-search-input" type="search" placeholder="Search chats…" autocomplete="off" />
-      <button id="header-search-close" class="icon-btn" type="button" aria-label="Close search">✕</button>
-    </div>
+    <!-- Slide-in panel drawer (inside Chat V2, styled like the panel mobile sidebar) -->
+    <div id="drawer-overlay" class="drawer-overlay hidden"></div>
+    <nav id="panel-drawer" class="panel-drawer hidden" aria-label="Panel navigation">
+      <div class="drawer-head">
+        <span class="brand-mark">A4</span>
+        <span class="drawer-title">A4CHAND Panel</span>
+        <button id="drawer-close" class="icon-btn" type="button" aria-label="Close menu">✕</button>
+      </div>
+      <div id="panel-menu-list" class="drawer-list"></div>
+    </nav>
 
-    <!-- Exact-username contact search -->
+    <!-- Exact-username / email contact search -->
     <div id="contact-search" class="contact-search">
-      <input id="contact-search-input" type="text" placeholder="Find contact by exact username…" autocomplete="off" autocapitalize="off" spellcheck="false" />
+      <input id="contact-search-input" type="text" placeholder="Find contact by exact username or email…" autocomplete="off" autocapitalize="off" spellcheck="false" />
       <button id="contact-search-btn" class="btn-primary" type="button">Search</button>
     </div>
     <div id="contact-search-result" class="contact-result hidden"></div>
@@ -57,13 +64,15 @@
       <button class="chip" data-filter="unread" type="button">Unread</button>
       <button class="chip" data-filter="favorites" type="button">Favorites</button>
       <button class="chip" data-filter="groups" type="button">Groups</button>
+      <button id="fav-add-btn" class="chip chip-action hidden" type="button">＋ Add to favorite</button>
+      <button id="group-create-btn" class="chip chip-action hidden" type="button">＋ Create Group</button>
     </div>
 
     <main id="views">
       <!-- CHATS -->
       <section id="view-chats" class="view active">
         <div id="chat-list" class="chat-list"></div>
-        <div id="chat-list-empty" class="empty hidden">No chats yet.<br />Search an exact username above to start chatting.</div>
+        <div id="chat-list-empty" class="empty hidden">No chats yet.<br />Search an exact username or email above to start chatting.</div>
       </section>
 
       <!-- UPDATES: Status then Channels -->
@@ -101,12 +110,13 @@
         <div class="thread-head">
           <button id="thread-back" class="icon-btn" type="button" aria-label="Back to chats">‹</button>
           <div class="avatar" id="thread-avatar">?</div>
-          <div class="thread-peer">
+          <div class="thread-peer" id="thread-peer">
             <strong id="thread-name">—</strong>
             <span id="thread-presence">—</span>
           </div>
           <button id="thread-voice-call" class="icon-btn" type="button" aria-label="Voice call" title="Voice call">📞</button>
           <button id="thread-video-call" class="icon-btn" type="button" aria-label="Video call" title="Video call">🎥</button>
+          <button id="thread-menu-btn" class="icon-btn" type="button" aria-label="More options" title="More options">⋮</button>
         </div>
         <div id="thread-body" class="thread-body"></div>
         <div id="thread-typing" class="thread-typing hidden"></div>
@@ -116,19 +126,14 @@
             <input id="composer-input" type="text" placeholder="Message" autocomplete="off" />
             <button id="btn-attach" class="icon-btn" type="button" aria-label="Attach">📎</button>
             <button id="btn-camera-send" class="icon-btn" type="button" aria-label="Camera">📷</button>
-          </div>
-          <div class="composer-row2">
-            <label class="mini-toggle"><input id="opt-view-once" type="checkbox" /> View once</label>
-            <label class="mini-toggle"><input id="opt-hd" type="checkbox" checked /> HD</label>
             <button id="btn-voice" class="icon-btn mic" type="button" aria-label="Voice message">🎙️</button>
-            <button id="btn-send" class="btn-primary round" type="button" aria-label="Send">➤</button>
+            <button id="btn-send" class="btn-primary round hidden" type="button" aria-label="Send">➤</button>
           </div>
-          <div id="emoji-keyboard" class="emoji-keyboard hidden"></div>
         </div>
       </section>
     </main>
 
-    <!-- Bottom tabs -->
+    <!-- Bottom tabs (home only — hidden inside an open thread) -->
     <nav id="tabs">
       <button class="tab active" data-tab="chats" type="button"><span class="tab-ico">💬</span><span>Chats</span><span class="tab-badge hidden" id="tab-badge-chats">0</span></button>
       <button class="tab" data-tab="updates" type="button"><span class="tab-ico">⭕</span><span>Updates</span></button>
@@ -138,22 +143,12 @@
   </div>
 </div>
 
-<!-- Three-dot menu: back to panel + app actions (the ONLY way out of Chat V2) -->
-<div id="menu-sheet" class="sheet hidden" role="menu">
-  <div class="sheet-title">Back to panel</div>
-  <div id="panel-menu-list"></div>
-  <div class="sheet-sep"></div>
+<!-- Thread three-dot menu: ONLY these four items -->
+<div id="thread-menu" class="sheet hidden" role="menu">
   <button class="menu-item" data-act="new-group" type="button">👥 New Group</button>
-  <button class="menu-item" data-act="link-devices" type="button">🔗 Link Devices</button>
+  <button class="menu-item" data-act="link-devices" type="button">🔗 Link Device</button>
   <button class="menu-item" data-act="read-all" type="button">✓ Read All</button>
   <button class="menu-item" data-act="settings" type="button">⚙️ Settings</button>
-</div>
-
-<!-- Notifications (bell) list -->
-<div id="notify-sheet" class="sheet hidden">
-  <div class="sheet-title">Notifications <button id="notify-read-all" class="link-btn" type="button">Mark all read</button></div>
-  <div id="notify-list" class="notify-list"></div>
-  <div id="notify-empty" class="empty hidden">No notifications.</div>
 </div>
 
 <!-- Attach sheet -->
@@ -176,26 +171,33 @@
         <option value="60">60s</option>
       </select>
     </label>
+    <p class="hint">Pick a photo or video to preview it with a caption before sending.</p>
+  </div>
+</div>
+
+<!-- Media preview sheet: pic/video on top, caption under it, Send under that.
+     View Once + HD live ONLY here — never in the composer. -->
+<div id="media-preview-sheet" class="sheet hidden">
+  <div class="sheet-title">Send media</div>
+  <div id="media-preview-wrap" class="media-preview-wrap"></div>
+  <input id="media-caption" type="text" placeholder="Add a caption…" autocomplete="off" />
+  <div class="media-opts">
+    <label class="mini-toggle"><input id="preview-view-once" type="checkbox" /> View once</label>
+    <label class="mini-toggle"><input id="preview-hd" type="checkbox" checked /> HD</label>
     <label>Quality
-      <select id="opt-quality">
+      <select id="preview-quality">
         <option value="hd">HD — full pixels</option>
         <option value="sd">Lower pixels — smaller MB</option>
       </select>
     </label>
-    <p class="hint">View once is toggled in the composer. Trim + quality apply to the next media you send.</p>
   </div>
+  <button id="media-send-btn" class="btn-primary" type="button">Send</button>
 </div>
 
-<!-- Emoji picker -->
+<!-- Emoji picker (opened by the emoji button; no emoji row in the composer) -->
 <div id="emoji-sheet" class="sheet hidden">
   <div class="sheet-title">Emoji</div>
   <div id="emoji-grid" class="emoji-grid"></div>
-</div>
-
-<!-- Gifts -->
-<div id="gift-sheet" class="sheet hidden">
-  <div class="sheet-title">Send a gift</div>
-  <div id="gift-grid" class="gift-grid"></div>
 </div>
 
 <!-- Message long-press menu -->
@@ -204,6 +206,54 @@
   <button class="menu-item" data-msg-act="delete-me" type="button">🗑️ Delete for me</button>
   <button class="menu-item" data-msg-act="delete-all" type="button">🗑️ Delete for everyone</button>
   <button class="menu-item" data-msg-act="close" type="button">✕ Close</button>
+</div>
+
+<!-- Chat-row long-press menu -->
+<div id="chat-menu" class="sheet hidden">
+  <div class="sheet-title" id="chat-menu-title">Chat</div>
+  <button class="menu-item" data-chat-act="pin" type="button">📌 Pin</button>
+  <button class="menu-item" data-chat-act="favorite" type="button">⭐ Favorite</button>
+  <button class="menu-item" data-chat-act="block" type="button">🚫 Block</button>
+  <button class="menu-item danger" data-chat-act="delete" type="button">🗑️ Delete Chat</button>
+  <button class="menu-item" data-chat-act="close" type="button">✕ Close</button>
+</div>
+
+<!-- Create group sheet -->
+<div id="group-sheet" class="sheet hidden">
+  <div class="sheet-title">New Group</div>
+  <div class="settings-form">
+    <label>Group name <input id="group-name" type="text" placeholder="Group name" /></label>
+    <label>Add users — one exact username per line
+      <textarea id="group-users" rows="3" placeholder="saim&#10;ali123"></textarea>
+    </label>
+    <label>Bio <input id="group-bio" type="text" placeholder="Group bio (optional)" /></label>
+    <label>Group DP (photo)
+      <input id="group-dp" type="file" accept="image/*" />
+    </label>
+    <p id="group-note" class="hint"></p>
+    <button id="group-create-confirm" class="btn-primary" type="button">Create group</button>
+  </div>
+</div>
+
+<!-- Add-to-favorite picker -->
+<div id="fav-sheet" class="sheet hidden">
+  <div class="sheet-title">Add to favorite</div>
+  <div id="fav-list" class="chat-list"></div>
+  <div id="fav-empty" class="empty hidden">No chats to add.</div>
+</div>
+
+<!-- Rename contact / edit group sheet -->
+<div id="rename-sheet" class="sheet hidden">
+  <div class="sheet-title" id="rename-title">Rename contact</div>
+  <div class="settings-form">
+    <label>Name <input id="rename-input" type="text" placeholder="Display name" /></label>
+    <label id="rename-bio-label" class="hidden">Bio <input id="rename-bio" type="text" placeholder="Group bio" /></label>
+    <label id="rename-dp-label" class="hidden">Group DP (photo)
+      <input id="rename-dp" type="file" accept="image/*" />
+    </label>
+    <p class="hint">This name shows on your side only, in the list and in the chat.</p>
+    <button id="rename-save" class="btn-primary" type="button">Save</button>
+  </div>
 </div>
 
 <!-- Call overlay -->

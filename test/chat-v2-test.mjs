@@ -69,18 +69,19 @@ check("(b) Channels component gates on main-admin email",
 // Uxe (V1 Chat) and H2e (Channels) keep their boxed calc(100dvh - 180px)
 // container by design — only C2e must be full-screen.
 const c2e = b.slice(b.indexOf("function C2e(){"), b.indexOf("function H2e(){"));
-check("(b2) C2e is full-screen: fixed inset-0, 100dvh, Back to Dashboard",
+check("(b2) C2e is full-screen: fixed inset-0, 100dvh, NO Back to Dashboard / Fullscreen buttons",
   c2e.includes('className:"fixed inset-0 w-screen bg-background font-mono"')
   && c2e.includes('style:{height:"100dvh"}')
-  && c2e.includes('" Back to Dashboard"')
-  && c2e.includes('onClick:()=>e("/dashboard")'));
+  && !c2e.includes('" Back to Dashboard"')
+  && !c2e.includes('title:o?"Exit fullscreen":"Fullscreen"'));
 check("(b2) C2e no longer uses the boxed calc(100dvh - 180px) container",
   !c2e.includes('calc(100dvh - 180px)') && !c2e.includes('minHeight:"480px"'));
 check("(b2) C2e keeps in-panel V2 iframe src, loading + error states, Try again",
   c2e.includes(`src:"${V2}"`) && c2e.includes("Loading Chat V2…")
   && c2e.includes("Chat V2 could not be loaded") && c2e.includes('children:"Try again"'));
-check("(b2) C2e keeps the Fullscreen toggle (mirrors Slots Bxe)",
-  c2e.includes('title:o?"Exit fullscreen":"Fullscreen"') && c2e.includes('document.fullscreenElement'));
+check("(b2) C2e has no Back to Dashboard / Fullscreen overlay (green hamburger inside Chat V2 is the only nav)",
+  !c2e.includes('" Back to Dashboard"') && !c2e.includes('title:o?"Exit fullscreen":"Fullscreen"')
+  && !c2e.includes('children:"Fullscreen"') && !c2e.includes('children:"Exit"'));
 
 // ---------- (c) auth: admin vs regular user ----------
 const admin = await login("aymen4chand@gmail.com");

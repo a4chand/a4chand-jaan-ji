@@ -21,7 +21,7 @@
  * only the user can create those keys (Firebase console, google-services.json,
  * FCM_SERVICE_ACCOUNT_JSON in Railway). This worker does NOT invent them.
  */
-var SW_VERSION = "a4cv2-sw-v1";
+var SW_VERSION = "a4cv2-sw-v2";
 var PENDING = []; // {id,title,body,tag,conversationId,url,at}
 
 function showNotif(item) {
@@ -108,13 +108,14 @@ self.addEventListener("notificationclick", function (e) {
   var url = data.url || "./index.html";
   if (e.action === "reply") {
     // Inline reply (Chrome): send straight to the backend reply endpoint.
+    // Contract: POST /api/chat-v2/messages/reply {conversationId, notificationId?, body}
     var text = (e.reply || "").trim();
     if (text && data.conversationId) {
       e.waitUntil(
         fetch("/api/chat-v2/messages/reply", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ conversationId: data.conversationId, text: text })
+          body: JSON.stringify({ conversationId: data.conversationId, notificationId: data.id, body: text })
         }).catch(function () { return null; })
       );
       return;
