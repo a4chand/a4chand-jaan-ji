@@ -339,6 +339,19 @@
   </div>
 </div>
 
+<!-- Permission denied sheet: shown when camera/mic is blocked.
+     Gallery/file picks need NO camera/mic permission; this sheet is only
+     for mic/camera (voice, voice/video calls). -->
+<div id="perm-sheet" class="sheet hidden">
+  <div class="sheet-title" id="perm-title">Camera / Microphone band hai</div>
+  <div id="perm-body" class="perm-body"></div>
+  <div class="perm-btns">
+    <button id="perm-settings" class="btn-ghost hidden" type="button">App Settings kholein</button>
+    <button id="perm-retry" class="btn-primary" type="button">Dobara try karein</button>
+    <button id="perm-close" class="btn-ghost" type="button">Band karein</button>
+  </div>
+</div>
+
 <input id="file-input" type="file" class="hidden" />
 <script src="./app.js"></script>
 </body>

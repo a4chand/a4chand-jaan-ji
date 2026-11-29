@@ -130,11 +130,11 @@ const server = http.createServer((req, res) => {
     const start = startS ? Number(startS) : 0;
     const end = endS ? Math.min(Number(endS), size - 1) : size - 1;
     if (start >= size || end < start) { res.writeHead(416, { "content-range": `bytes */${size}` }); res.end(); return; }
-    res.writeHead(206, { "content-type": MIME[path.extname(p)] || "application/octet-stream", "content-range": `bytes ${start}-${end}/${size}`, "accept-ranges": "bytes", "content-length": end - start + 1 });
+    res.writeHead(206, { "content-type": MIME[path.extname(p)] || "application/octet-stream", "content-range": `bytes ${start}-${end}/${size}`, "accept-ranges": "bytes", "content-length": end - start + 1, "permissions-policy": "camera=(self), microphone=(self)" });
     fs.createReadStream(p, { start, end }).pipe(res);
     return;
   }
-  res.writeHead(200, { "content-type": MIME[path.extname(p)] || "application/octet-stream", "accept-ranges": "bytes", "content-length": size });
+  res.writeHead(200, { "content-type": MIME[path.extname(p)] || "application/octet-stream", "accept-ranges": "bytes", "content-length": size, "permissions-policy": "camera=(self), microphone=(self)" });
   fs.createReadStream(p).pipe(res);
 });
 server.listen(PORT, "0.0.0.0", () => console.log(`A4CHAND Jaan ji running at http://localhost:${PORT}  (API on ${API_PORT})`));

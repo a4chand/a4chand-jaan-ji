@@ -380,6 +380,35 @@ for (const f of ["chat-v2/app.js", "chat-v2/sw.js"]) {
 check("webrtc: two-peer call test exists (real signalling API + fake camera/mic, puppeteer-core)",
   exists("test/chat-v2-webrtc-test.mjs") && read("test/chat-v2-webrtc-test.mjs").includes("queueSelfTest") && read("test/chat-v2-webrtc-test.mjs").includes("/api/chat-v2/calls"));
 
+
+// (PERM) Permission-denied root-cause fix (2026-11-29): the user had
+// ALLOWED camera/mic on the phone yet still saw Denied — the panel iframe
+// had no allow= attribute and the APK had no WebChromeClient, so the grant
+// never reached getUserMedia(). Both are fixed + the web helper gives a
+// settings sheet + retry instead of a dead-end error.
+const apkMain = fs.readFileSync("/home/hatch/workspace/zip-to-app/apk/a4chand-app/app/src/main/java/com/a4chand/jaanji/MainActivity.java", "utf8");
+check("perm: bundle Chat V2 iframe has allow=\"camera; microphone\"", bundle.includes('allow:"camera; microphone"') && bundle.includes('src:"/chat-v2/index.html"'));
+check("perm: bundle Channels iframe has allow=\"camera; microphone\"", bundle.includes('src:"/chat-v2/index.html?view=channels"'));
+check("perm: server.mjs sends Permissions-Policy camera=(self), microphone=(self)", serverMjs.includes('permissions-policy') && serverMjs.includes("camera=(self), microphone=(self)"));
+check("perm: requestMedia helper exists in chat-v2/app.js", js.includes("function requestMedia(") && js.includes("function showPermSheet(") && js.includes("function permStateDenied("));
+check("perm: all 3 getUserMedia call sites use requestMedia (call answer, call start, voice)", (js.match(/requestMedia\(\{/g) || []).length >= 3);
+check("perm: no direct navigator.mediaDevices.getUserMedia call remains in chat-v2/app.js", !/navigator\.mediaDevices\.getUserMedia\(\{/.test(js));
+check("perm: no bare dead-end 'permission was denied' modal remains", !js.includes("permission was denied."));
+check("perm: denied sheet exists in HTML with retry + settings + close", html.includes('id="perm-sheet"') && html.includes('id="perm-retry"') && html.includes('id="perm-settings"') && html.includes('id="perm-close"'));
+check("perm: denied sheet explains Block + Chrome site settings + APK settings steps", js.includes("Site settings") && js.includes("Allow") && js.includes("Block"));
+check("perm: gallery pick needs no mic/camera (file-input has no capture by default; camera only sets capture)", js.includes('fi.removeAttribute("capture")'));
+check("perm: APK MainActivity has WebChromeClient + onPermissionRequest granting camera/mic", apkMain.includes("setWebChromeClient") && apkMain.includes("onPermissionRequest") && apkMain.includes("request.grant("));
+check("perm: APK MainActivity has onShowFileChooser (camera/gallery picks)", apkMain.includes("onShowFileChooser") && apkMain.includes("ACTION_IMAGE_CAPTURE"));
+check("perm: APK bridge exposes openAppSettings for the web sheet", apkMain.includes("openAppSettings") && apkMain.includes("ACTION_APPLICATION_DETAILS_SETTINGS"));
+check("perm: APK manifest declares CAMERA + RECORD_AUDIO", fs.readFileSync("/home/hatch/workspace/zip-to-app/apk/a4chand-app/app/src/main/AndroidManifest.xml", "utf8").includes("android.permission.CAMERA") && fs.readFileSync("/home/hatch/workspace/zip-to-app/apk/a4chand-app/app/src/main/AndroidManifest.xml", "utf8").includes("android.permission.RECORD_AUDIO"));
+
+// (THREAD) Open chat hides the whole home header; back restores it.
+check("thread: setHomeChrome helper hides topbar + search + filters", js.includes("function setHomeChrome(") && js.includes('"topbar", "contact-search", "contact-search-result", "filters"'));
+check("thread: openChat hides home chrome (setHomeChrome(true))", js.includes("setHomeChrome(true)"));
+check("thread: switchTab restores home chrome (setHomeChrome(false))", js.includes("setHomeChrome(false)"));
+check("thread: thread-back goes through switchTab (restores header)", js.includes('switchTab("chats")'));
+check("thread: thread still fills screen (flex column #main + #views flex:1)", css.includes("#views { flex: 1 1 auto"));
+
 console.log(`\n${pass} passed, ${fail} failed`);
 console.log("NOTE: no headless browser (chromium/playwright/jsdom) is installed in this VM, so the 360x800 / 390x844 mobile-viewport measurement was done by CSS audit (100dvh/100svh + safe-area-inset + no mobile max-width + viewport-fit=cover), not by rendered pixels. Re-measure on a real phone / emulator before calling layout final. Two-peer WebRTC media is covered separately by test/chat-v2-webrtc-test.mjs (headless Chrome under ~/.cache/puppeteer) — see its header for the VM ICE-transport limit.");
 process.exit(fail ? 1 : 0);

@@ -250,6 +250,96 @@
     $("modal-cancel").onclick = function () { $("modal").classList.add("hidden"); };
   }
 
+  // ---------- media permissions (ROOT CAUSE FIX, 2026-11-29) ----------
+  // Why users saw "Permission Denied" even though they had ALLOWED the
+  // permissions on the phone: Chat V2 runs inside a panel <iframe> that
+  // had NO allow="camera; microphone" attribute, so the browser auto-denied
+  // every getUserMedia() call inside the frame — the phone-level grant never
+  // reached the page. And in the panel APK there was NO WebChromeClient at
+  // all, so WebView.onPermissionRequest was never granted either. Both are
+  // fixed now (bundle iframe allow + native WebChromeClient), and this
+  // helper makes the flow robust even if a grant is still missing:
+  //   * only the permission the action needs (mic-only for voice,
+  //     camera+mic for video, NOTHING for picking an existing gallery file)
+  //   * called on the tap gesture, never in the background
+  //   * NotAllowedError never ends in a dead "Permission Denied" — it opens
+  //     the settings sheet below with exact steps + a Try Again button.
+  //   * navigator.permissions pre-check: if the browser already reports
+  //     "denied", we show the sheet straight away instead of calling
+  //     getUserMedia again (Chrome would just fail silently).
+  var permRetryFn = null;
+  function permStepsHTML(what) {
+    return "<p><strong>" + esc(what) + "</strong> ke liye Camera / Microphone ki permission band hai.</p>"
+      + "<p class=\"perm-note\">Phone ki Settings me permission Allow hone ke bawajood bhi agar yeh dikhe, to wajah yeh hai ke browser ne is page ko abhi tak allow nahi kiya — neeche steps se allow karein, phir Dobara try karein.</p>"
+      + "<ol>"
+      + "<li><strong>A4CHAND app (APK) me:</strong> App Settings kholein button dabayein, phir Permissions &rarr; Camera aur Microphone &rarr; <strong>Allow</strong> karein.</li>"
+      + "<li><strong>Chrome browser me:</strong> address bar ke left lock icon &rarr; Site settings &rarr; Camera aur Microphone &rarr; <strong>Allow</strong> karein, phir page reload karein.</li>"
+      + "<li>Agar pehle <strong>Block</strong> dabaya tha, to browser dobara nahi poochhega — upar wale steps se hi Allow karna hoga.</li>"
+      + "</ol>"
+      + "<p class=\"perm-note\">Gallery se purani photo/video bhejne ke liye Camera/Microphone ki zaroorat nahi hoti.</p>";
+  }
+  function showPermSheet(what, retryFn) {
+    permRetryFn = retryFn || null;
+    $("perm-title").textContent = "Camera / Microphone band hai";
+    $("perm-body").innerHTML = permStepsHTML(what);
+    var hasBridge = !!(window.A4PanelBridge && window.A4PanelBridge.openAppSettings);
+    $("perm-settings").classList.toggle("hidden", !hasBridge);
+    showSheet($("perm-sheet"));
+  }
+  function permFeatureBlocked(kind) {
+    // True when the embedding frame / policy itself blocks the feature —
+    // getUserMedia would fail even with a phone-level grant.
+    try {
+      if (document.permissionsPolicy && document.permissionsPolicy.allowsFeature) {
+        if (kind === "video") return !document.permissionsPolicy.allowsFeature("camera") || !document.permissionsPolicy.allowsFeature("microphone");
+        return !document.permissionsPolicy.allowsFeature("microphone");
+      }
+    } catch (e) {}
+    return false;
+  }
+  function permStateDenied(kind) {
+    // Best-effort pre-check; Permissions API may not exist in WebView.
+    if (!navigator.permissions || !navigator.permissions.query) return Promise.resolve(false);
+    var names = kind === "video" ? ["camera", "microphone"] : ["microphone"];
+    return Promise.all(names.map(function (n) {
+      return navigator.permissions.query({ name: n }).then(function (s) { return s.state === "denied"; }).catch(function () { return false; });
+    })).then(function (r) { return r.some(Boolean); }).catch(function () { return false; });
+  }
+  function requestMedia(constraints, what, retryFn) {
+    // Returns a Promise<MediaStream>. On denial it shows the settings
+    // sheet (with retry) and rejects with an Error whose .denied = true.
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showModal(what, "<p>Is browser/app me camera/microphone supported nahi hai. A4CHAND app ka naya version install karein ya Chrome me kholein.</p>", "OK");
+      var e0 = new Error("no mediaDevices"); e0.denied = true; return Promise.reject(e0);
+    }
+    if (permFeatureBlocked(constraints.video ? "video" : "audio")) {
+      showPermSheet(what, retryFn);
+      var e1 = new Error("feature blocked by frame"); e1.denied = true; return Promise.reject(e1);
+    }
+    return permStateDenied(constraints.video ? "video" : "audio").then(function (alreadyDenied) {
+      if (alreadyDenied) {
+        showPermSheet(what, retryFn);
+        var e2 = new Error("already denied"); e2.denied = true; throw e2;
+      }
+      return navigator.mediaDevices.getUserMedia(constraints);
+    }).catch(function (err) {
+      if (err && err.denied) throw err;
+      var name = (err && err.name) || "";
+      if (name === "NotAllowedError" || name === "SecurityError") {
+        showPermSheet(what, retryFn);
+        var e3 = new Error("permission denied"); e3.denied = true; throw e3;
+      }
+      if (name === "NotFoundError" || name === "OverconstrainedError") {
+        showModal(what, "<p>Camera/microphone nahi mila — is device me " + (constraints.video ? "camera" : "microphone") + " nahi hai ya kisi aur app ne use kar rakha hai. Dusri app band karke dobara try karein.</p>", "OK");
+      } else if (name === "NotReadableError") {
+        showModal(what, "<p>Camera/microphone kisi aur app ne use kar rakha hai. Woh app band karke dobara try karein.</p>", "OK");
+      } else {
+        showModal(what, "<p>Camera/microphone start nahi hua (" + esc(name || "error") + "). Dobara try karein.</p>", "OK");
+      }
+      var e4 = err instanceof Error ? err : new Error(String(err)); e4.denied = true; throw e4;
+    });
+  }
+
   // ---------- panel drawer (green hamburger, top-left) ----------
   function goPanel(route) {
     try { if (window.top && window.top !== window) { window.top.location.href = route; return; } } catch (e) {}
@@ -285,6 +375,17 @@
   function closeDrawer() { $("panel-drawer").classList.add("hidden"); $("drawer-overlay").classList.add("hidden"); }
   function toggleDrawer() { if ($("panel-drawer").classList.contains("hidden")) openDrawer(); else closeDrawer(); }
 
+
+  // ---------- home chrome visibility (thread = full screen) ----------
+  // Home header = #topbar (brand, hamburger, camera, three-dot) +
+  // #contact-search (+ result) + #filters (All/Unread/Favorites/Groups).
+  // Inside an open chat ALL of it is hidden so the thread fills the
+  // screen top-to-bottom; back (thread-back -> switchTab) restores it.
+  function setHomeChrome(hidden) {
+    ["topbar", "contact-search", "contact-search-result", "filters"].forEach(function (id) {
+      var el = $(id); if (el) el.classList.toggle("hidden", !!hidden);
+    });
+  }
   // ---------- tabs / views ----------
   function switchTab(tab) {
     state.tab = tab;
@@ -292,6 +393,7 @@
     ["chats", "updates", "community", "calls"].forEach(function (v) { $("view-" + v).classList.toggle("active", v === tab); });
     $("view-thread").classList.remove("active");
     state.openConv = null;
+    setHomeChrome(false); // back on home: header, search, filters, camera, three-dot all return
     $("tabs").classList.remove("hidden");
     if (tab === "calls") renderCalls();
     if (tab === "updates") renderUpdates();
@@ -390,6 +492,7 @@
   function openChat(c) {
     state.openConv = c;
     switchView("view-thread");
+    setHomeChrome(true); // inside a chat: NO home header at all — thread fills the screen
     $("tabs").classList.add("hidden"); // no bottom tabs inside a thread
     $("thread-name").textContent = displayName(c);
     var dp = c.dpUrl || (peerOf(c) && peerOf(c).dpUrl);
@@ -1087,11 +1190,11 @@
     state.conversations.forEach(function (c) { if (String(c.id) === String(call.conversationId)) conv = c; });
     activeCall = { conv: conv || { id: call.conversationId }, kind: kind, started: Date.now(), id: call.id, answered: true, role: "callee" };
     appliedIce = 0; remoteDescSet = false; remoteDescReady = false; pendingIce = []; remoteStream = null;
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.RTCPeerConnection) {
+    if (!window.RTCPeerConnection) {
       showModal("Call", "<p>Calling is not supported in this browser.</p>", "OK");
       endCall(true); return;
     }
-    navigator.mediaDevices.getUserMedia({ audio: true, video: kind === "video" }).then(function (stream) {
+    requestMedia({ audio: true, video: kind === "video" }, kind === "video" ? "Video call" : "Voice call", function () { answerCall(call); }).then(function (stream) {
       if (!activeCall || activeCall.id !== call.id) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
       localStream = stream;
       if (kind === "video") { var lv = $("call-local-video"); lv.srcObject = stream; lv.classList.remove("hidden"); var plv = lv.play(); if (plv && plv.catch) plv.catch(function () {}); }
@@ -1114,8 +1217,9 @@
         if (signalTimer) clearInterval(signalTimer);
         signalTimer = setInterval(pollSignal, 2000);
       });
-    }).catch(function () {
-      if (activeCall && activeCall.id === call.id) { showModal("Call", "<p>Microphone/camera permission was denied.</p>", "OK"); endCall(true); }
+    }).catch(function (err) {
+      // requestMedia already showed the settings sheet on denial.
+      if (activeCall && activeCall.id === call.id) { if (!err || !err.denied) showModal("Call", "<p>Call start nahi hui — dobara try karein.</p>", "OK"); endCall(true); }
     });
   }
   function startCall(conv, kind) {
@@ -1132,17 +1236,19 @@
     appliedIce = 0; remoteDescSet = false; remoteDescReady = false; pendingIce = []; remoteStream = null;
     // Invite via the backend with conversationId (not peer name).
     var invite = apiPost("/api/chat-v2/calls", { conversationId: conv.id, kind: kind }).then(function (j) { return j && (j.id || j.callId); });
-    var media = (navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.RTCPeerConnection ?
-      navigator.mediaDevices.getUserMedia({ audio: true, video: kind === "video" }) : Promise.reject(new Error("no media")))
+    var mediaDenied = false;
+    var media = (!window.RTCPeerConnection ? Promise.reject(new Error("no rtc"))
+      : requestMedia({ audio: true, video: kind === "video" }, kind === "video" ? "Video call" : "Voice call", function () { startCall(conv, kind); }))
       .then(function (stream) {
         localStream = stream;
         if (kind === "video") { var lv = $("call-local-video"); lv.srcObject = stream; lv.classList.remove("hidden"); var plv = lv.play(); if (plv && plv.catch) plv.catch(function () {}); }
         pc = makeCallPc(kind);
         stream.getTracks().forEach(function (t) { pc.addTrack(t, stream); });
         return pc.createOffer().then(function (offer) { return pc.setLocalDescription(offer).then(function () { return offer; }); });
-      }).catch(function () { return null; });
+      }).catch(function (err) { mediaDenied = true; return null; });
     Promise.all([invite, media]).then(function (res) {
       if (!activeCall) return;
+      if (mediaDenied) { endCall(true); return; } // settings sheet already shown by requestMedia
       activeCall.id = res[0] || null;
       if (res[1] && activeCall.id) apiPost("/api/chat-v2/calls/" + encodeURIComponent(activeCall.id) + "/offer", { sdp: res[1].sdp, type: res[1].type });
       if (!activeCall.id) { showModal("Call", "<p>Could not start the call — the server did not answer.</p>", "OK"); endCall(true); return; }
@@ -1400,8 +1506,8 @@
     var c = state.openConv;
     if (mediaRecorder && mediaRecorder.state === "recording") { finishVoice(false); return; }
     if (!c) { showModal("Voice message", "<p>Open a chat first.</p>", "OK"); return; }
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) { showModal("Voice message", "<p>Voice recording is not supported in this browser.</p>", "OK"); return; }
-    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+    if (!window.MediaRecorder) { showModal("Voice message", "<p>Voice recording is not supported in this browser.</p>", "OK"); return; }
+    requestMedia({ audio: true }, "Voice message", function () { toggleVoice(); }).then(function (stream) {
       voiceStream = stream;
       voiceChunks = []; voiceStart = Date.now(); voiceCancelled = false;
       var recMime = pickVoiceMime();
@@ -1440,7 +1546,7 @@
       publishTyping("recording"); // the other side sees "recording voice..."
       $("voice-rec-time").textContent = "0:00";
       voiceTimer = setInterval(function () { $("voice-rec-time").textContent = fmtRecSecs(Date.now() - voiceStart); }, 250);
-    }).catch(function () { showModal("Voice message", "<p>Microphone permission was denied.</p>", "OK"); });
+    }).catch(function () { /* requestMedia already showed the settings sheet on denial */ });
   }
   function finishVoice(cancel) {
     voiceCancelled = !!cancel;
@@ -1713,6 +1819,12 @@
     $("btn-attach").addEventListener("click", openAttach);
     $("btn-camera-send").addEventListener("click", function () { handleAttach("camera"); });
     $("btn-voice").addEventListener("click", toggleVoice);
+    (function () {
+      var r = $("perm-retry"), s = $("perm-settings"), c = $("perm-close");
+      if (r) r.addEventListener("click", function () { hideSheets(); if (permRetryFn) permRetryFn(); });
+      if (s) s.addEventListener("click", function () { try { if (window.A4PanelBridge && window.A4PanelBridge.openAppSettings) window.A4PanelBridge.openAppSettings(); } catch (e) {} });
+      if (c) c.addEventListener("click", function () { hideSheets(); });
+    })();
     $("voice-rec-stop").addEventListener("click", function () { finishVoice(false); });
     $("voice-rec-cancel").addEventListener("click", function () { finishVoice(true); });
     $("media-send-btn").addEventListener("click", sendPendingMedia);
