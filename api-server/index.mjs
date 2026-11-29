@@ -59195,11 +59195,14 @@ __export(schema_exports, {
   approvedEmailsTable: () => approvedEmailsTable,
   botSafetyTable: () => botSafetyTable,
   campaignsTable: () => campaignsTable,
+  approvedSlotsItemsTable: () => approvedSlotsItemsTable,
   editorsItemsTable: () => editorsItemsTable,
+  slotsItemsTable: () => slotsItemsTable,
   historyTable: () => historyTable,
   insertAdminSettingsSchema: () => insertAdminSettingsSchema,
   insertBotSafetySchema: () => insertBotSafetySchema,
   insertCampaignSchema: () => insertCampaignSchema,
+  insertApprovedSlotsItemSchema: () => insertApprovedSlotsItemSchema,
   insertEditorsItemSchema: () => insertEditorsItemSchema,
   insertHistorySchema: () => insertHistorySchema,
   insertMaintenanceModeSchema: () => insertMaintenanceModeSchema,
@@ -70840,6 +70843,42 @@ var EDITORS_SEED_ITEMS = [
   { platform: "twitter", title: "Twitter Insight Editor" }
 ];
 
+// ../../lib/db/src/schema/slots-items.ts
+// Slots & Approved Slots: same shape — a title, an optional image, and a
+// pasted script (long text). Two separate tables (one per section) so the
+// sections stay independent. NO seed rows: both sections start empty; the
+// main admin adds items.
+var slotsItemsTable = pgTable("slots_items", {
+  id: serial("id").primaryKey(),
+  title: text("title").notNull(),
+  imageUrl: text("image_url"),
+  imageName: text("image_name"),
+  script: text("script").notNull().default(""),
+  createdByUserId: integer("created_by_user_id"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+});
+var approvedSlotsItemsTable = pgTable("approved_slots_items", {
+  id: serial("id").primaryKey(),
+  title: text("title").notNull(),
+  imageUrl: text("image_url"),
+  imageName: text("image_name"),
+  script: text("script").notNull().default(""),
+  createdByUserId: integer("created_by_user_id"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+});
+var insertSlotsItemSchema = createInsertSchema(slotsItemsTable).omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true
+});
+var insertApprovedSlotsItemSchema = createInsertSchema(approvedSlotsItemsTable).omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true
+});
+
 // ../../lib/db/src/index.ts
 var { Pool: Pool3 } = esm_default;
 if (!process.env.DATABASE_URL) {
@@ -72570,6 +72609,128 @@ async function ensureEditorsItems() {
 }
 var editors_default = router8;
 
+// src/routes/slots-items.ts
+// Slots & Approved Slots share one factory: identical behaviour, separate
+// tables (slots_items / approved_slots_items). Any logged-in user can list
+// and view; only the main admin (aymen4chand@gmail.com) can add or delete.
+function slotImageFileFilter(_req, file2, cb) {
+  const mime = (file2.mimetype || "").toLowerCase();
+  const ext = safeExt(file2.originalname);
+  const ok = file2.fieldname === "image" && (mime.startsWith("image/") || [".png", ".jpg", ".jpeg", ".svg", ".webp", ".gif"].includes(ext));
+  if (!ok) {
+    cb(new Error(`Invalid image file: ${file2.originalname}`));
+    return;
+  }
+  cb(null, true);
+}
+var uploadSlotImage = (0, import_multer.default)({
+  storage,
+  fileFilter: slotImageFileFilter,
+  limits: { fileSize: 20 * 1024 * 1024, files: 1 }
+}).single("image");
+function makeSlotsRouter(table, label) {
+  var router = (0, import_express8.Router)();
+  function toPublicSlot(row) {
+    return {
+      id: row.id,
+      title: row.title,
+      imageUrl: row.imageUrl,
+      imageName: row.imageName,
+      script: row.script,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt
+    };
+  }
+  router.get("/", requireAuth, async (_req, res) => {
+    try {
+      const rows = await db.select().from(table).orderBy(asc(table.id));
+      res.json(rows.map(toPublicSlot));
+    } catch (err) {
+      logger.error({ err }, `Failed to list ${label} items`);
+      res.status(500).json({ error: `Could not load ${label}` });
+    }
+  });
+  router.post("/", requireMainAdmin, uploadSlotImage, async (req, res) => {
+    try {
+      const user = req.user;
+      const title = typeof req.body?.title === "string" ? req.body.title.trim() : "";
+      const script = typeof req.body?.script === "string" ? req.body.script : "";
+      if (!title) {
+        res.status(400).json({ error: "Title is required" });
+        return;
+      }
+      const [row] = await db.insert(table).values({
+        title,
+        script,
+        imageUrl: publicUrl(req.file || null),
+        imageName: fileName(req.file || null),
+        createdByUserId: user.id
+      }).returning();
+      res.status(201).json(toPublicSlot(row));
+    } catch (err) {
+      logger.error({ err }, `Failed to create ${label} item`);
+      res.status(500).json({ error: "Could not create item" });
+    }
+  });
+  router.delete("/:id", requireMainAdmin, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        res.status(400).json({ error: "Invalid item id" });
+        return;
+      }
+      const [existing] = await db.select().from(table).where(eq(table.id, id));
+      if (!existing) {
+        res.status(404).json({ error: "Item not found" });
+        return;
+      }
+      await db.delete(table).where(eq(table.id, id));
+      deleteUploadFile(existing.imageUrl);
+      res.json({ ok: true });
+    } catch (err) {
+      logger.error({ err }, `Failed to delete ${label} item`);
+      res.status(500).json({ error: "Could not delete item" });
+    }
+  });
+  return router;
+}
+var slotsItems_default = makeSlotsRouter(slotsItemsTable, "slots");
+var approvedSlots_default = makeSlotsRouter(approvedSlotsItemsTable, "approved slots");
+async function ensureSlotsItems() {
+  try {
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "slots_items" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "title" text NOT NULL,
+          "image_url" text,
+          "image_name" text,
+          "script" text DEFAULT '' NOT NULL,
+          "created_by_user_id" integer,
+          "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+          "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+        )`);
+  } catch (err) {
+    logger.error({ err }, "Failed to ensure slots_items table");
+  }
+}
+async function ensureApprovedSlotsItems() {
+  try {
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "approved_slots_items" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "title" text NOT NULL,
+          "image_url" text,
+          "image_name" text,
+          "script" text DEFAULT '' NOT NULL,
+          "created_by_user_id" integer,
+          "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+          "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+        )`);
+  } catch (err) {
+    logger.error({ err }, "Failed to ensure approved_slots_items table");
+  }
+}
+
 // src/routes/index.ts
 var router9 = (0, import_express9.Router)();
 router9.use(health_default);
@@ -72580,6 +72741,8 @@ router9.use("/stats", stats_default);
 router9.use("/bot-safety", bot_safety_default);
 router9.use("/admin", admin_default);
 router9.use("/editors", editors_default);
+router9.use("/slots-items", slotsItems_default);
+router9.use("/approved-slots", approvedSlots_default);
 var routes_default = router9;
 
 // src/app.ts
@@ -72655,6 +72818,8 @@ app_default.listen(port, async (err) => {
   logger.info({ port }, "Server listening");
   await seedAdmin();
   await ensureEditorsItems();
+  await ensureSlotsItems();
+  await ensureApprovedSlotsItems();
   startExecutor();
 });
 /*! Bundled license information:
