@@ -73617,7 +73617,7 @@ async function chatV2PresenceMap(userIds) {
     // Honor the is_online flag: /presence/offline stamps lastSeen=now AND
     // clears the flag, so a just-disconnected user reads offline at once
     // instead of lingering "online" for the 60s heartbeat window.
-    map.set(r.userId, { lastSeen: r.lastSeen || null, isOnline: !!r.isOnline && lastSeenMs > 0 && Date.now() - lastSeenMs < 60000 });
+    map.set(r.userId, { lastSeen: r.lastSeen || null, isOnline: !!r.isOnline && lastSeenMs > 0 && Date.now() - lastSeenMs < 30000 });
   }
   return map;
 }
@@ -73650,7 +73650,11 @@ function chatV2ComputeStatus(msg, memberIds, readUserIds, onlineIds) {
   if (recipients.length === 0) return "sent";
   const readCount = recipients.filter((id) => readUserIds.has(id)).length;
   if (readCount === recipients.length) return "read";
-  if (msg.status === "delivered" || recipients.some((id) => readUserIds.has(id) || onlineIds.has(id))) return "delivered";
+  // Delivered ONLY when the recipient actually fetched the message (the
+  // GET-messages side-effect flips status to "delivered") or has read it.
+  // Being merely "online" must NOT produce a double tick — that is why
+  // senders saw double ticks for users who never received anything.
+  if (msg.status === "delivered" || recipients.some((id) => readUserIds.has(id))) return "delivered";
   return "sent";
 }
 async function chatV2ShapeMessages(rows, viewerId, memberIds) {
@@ -74613,7 +74617,11 @@ var chatV2_default = (() => {
       const convIds = memberships.map((m) => m.conversationId);
       const rows = await db.select().from(chatV2CallsTable).orderBy(desc(chatV2CallsTable.startedAt)).limit(50);
       const mine = rows.filter((c) => c.callerId === me.id || c.calleeId === me.id || (c.conversationId && convIds.includes(c.conversationId)));
-      res.json(mine.map((c) => chatV2ShapeCall(c, me.id)));
+      // Call history used to show "?" — the shape carried no names at all.
+      const callerIds = [...new Set(mine.map((c) => c.callerId))];
+      const callers = callerIds.length ? await db.select().from(usersTable).where(inArray(usersTable.id, callerIds)) : [];
+      const callerById = new Map(callers.map((u) => [u.id, u.name]));
+      res.json(mine.map((c) => ({ ...chatV2ShapeCall(c, me.id), callerName: callerById.get(c.callerId) || "", peerName: c.callerId === me.id ? (callerById.get(c.calleeId) || "") : (callerById.get(c.callerId) || "") })));
     } catch (err) {
       logger.error({ err }, "Failed to list Chat V2 calls");
       res.status(500).json({ error: "Could not load calls" });
@@ -74849,7 +74857,8 @@ var chatV2_default = (() => {
   // photo never rides inside the JSON body (the global JSON parser caps at
   // 100kb — the old data-URL-in-message path 413'd on any real photo, and a
   // voice message with no mediaUrl at all 400'd). Served back via
-  // GET /api/chat-v2/media/:file (Bearer auth; unguessable random names).
+  // GET /api/chat-v2/media/:file (NO auth — media tags cannot send a
+  // Bearer token; filenames are unguessable random names).
   // server.mjs also serves /uploads/* statically, but the API route is the
   // contract — it works when the API runs standalone too.
   function chatV2MediaExt(mime, originalname) {
@@ -74887,7 +74896,13 @@ var chatV2_default = (() => {
     });
   });
   var CHAT_V2_MEDIA_MIME = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".wav": "audio/wav", ".pdf": "application/pdf", ".txt": "text/plain" };
-  router.get("/media/:file", requireAuth, async (req, res) => {
+  // GET /media/:file — NO auth on purpose: <img>/<video>/<audio> tags in a
+  // chat thread cannot send an Authorization header, so with requireAuth
+  // every photo/video/voice/DP came back 401 and the other side saw only
+  // the filename text (e.g. "photo.png"). Filenames are unguessable
+  // capability URLs (timestamp + 12 random hex chars), and the same files
+  // are already served publicly as /uploads/chat-v2/* by server.mjs.
+  router.get("/media/:file", async (req, res) => {
     try {
       const name = path.basename(String(req.params.file || ""));
       if (!name || !/^[A-Za-z0-9._-]+$/.test(name)) { res.status(404).json({ error: "File not found" }); return; }

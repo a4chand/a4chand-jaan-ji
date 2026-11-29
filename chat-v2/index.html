@@ -117,11 +117,19 @@
           </div>
           <button id="thread-voice-call" class="icon-btn" type="button" aria-label="Voice call" title="Voice call">📞</button>
           <button id="thread-video-call" class="icon-btn" type="button" aria-label="Video call" title="Video call">🎥</button>
-          <button id="thread-menu-btn" class="icon-btn" type="button" aria-label="More options" title="More options">⋮</button>
         </div>
         <div id="thread-body" class="thread-body"></div>
         <div id="thread-typing" class="thread-typing hidden"></div>
         <div class="composer">
+          <!-- Voice recording bar: visible while recording, live seconds. -->
+          <div id="voice-rec-bar" class="voice-rec-bar hidden">
+            <span class="rec-dot" aria-hidden="true"></span>
+            <span class="rec-label">Recording</span>
+            <span id="voice-rec-time" class="rec-time">0:00</span>
+            <span id="voice-rec-status" class="rec-status"></span>
+            <button id="voice-rec-cancel" class="btn-ghost" type="button">Cancel</button>
+            <button id="voice-rec-stop" class="btn-primary" type="button">Stop &amp; send</button>
+          </div>
           <div class="composer-row">
             <button id="btn-emoji" class="icon-btn" type="button" aria-label="Emoji">😀</button>
             <input id="composer-input" type="text" placeholder="Message" autocomplete="off" />
@@ -189,7 +197,19 @@
       </select>
     </label>
   </div>
+  <!-- Upload progress: % sent + % left, shown while the file uploads. -->
+  <div id="media-progress" class="media-progress hidden">
+    <div class="media-progress-track"><div id="media-progress-bar" class="media-progress-bar"></div></div>
+    <span id="media-progress-text">Uploading… 0%</span>
+  </div>
   <button id="media-send-btn" class="btn-primary" type="button">Send</button>
+</div>
+
+<!-- Top-right three-dot menu (V2 home header): ONLY Link Device + Edit. -->
+<div id="top-menu" class="sheet hidden">
+  <button class="menu-item" data-top-act="link-device" type="button">🔗 Link Device</button>
+  <button class="menu-item" data-top-act="edit" type="button">✏️ Edit</button>
+  <button class="menu-item" data-top-act="close" type="button">✕ Close</button>
 </div>
 
 <!-- Emoji picker (opened by the emoji button; no emoji row in the composer) -->

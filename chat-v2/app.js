@@ -46,13 +46,23 @@
  *  - A 404 on ONE endpoint never flips the whole app offline — only that
  *    feature is marked unavailable. 401 shows the login gate.
  *  - Ticks come from server message.status only: sent = single grey tick,
- *    delivered = double grey ticks, read = double BLUE ticks.
+ *    delivered = double grey ticks, read = double BLUE ticks. Delivered
+ *    means the other side actually fetched the message (never just "online").
+ *  - Delivery is poll-based (no WebSocket in this app): the open thread
+ *    re-fetches every 2s and the list every 5s, so a message appears on the
+ *    other side within ~2s and the double tick follows within ~2s after
+ *    that. Presence heartbeat is every 10s; closing the app stamps offline
+ *    at once (pagehide + hidden-for-1s), never a 60s linger.
+ *  - The panel shell's bell + any wrapper buttons are hidden from inside
+ *    this iframe (same origin) while Chat V2 is open — there is no bell
+ *    inside Chat V2 itself. The top-right three-dot shows ONLY Link Device
+ *    + Edit. The thread header has NO three-dot.
  */
 (function () {
   "use strict";
   var ADMIN_EMAIL = "aymen4chand@gmail.com";
   var TOKEN_KEYS = ["a4s_token", "token"];
-  var POLL_MS = 15000, HEARTBEAT_MS = 20000;
+  var POLL_MS = 5000, HEARTBEAT_MS = 10000, THREAD_POLL_MS = 2000, CALL_POLL_MS = 2000;
   var STUN = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun1.l.google.com:19302" }] };
   // Real panel sidebar, same items + order + routes as the panel itself
   // (assets bundle sidebar): Dashboard, Bot Safety, Panels, Orders group
@@ -127,18 +137,32 @@
   // Multipart upload: POST /api/chat-v2/upload (FormData {file}) -> {url,...}.
   // Files never ride inside the JSON message body (100kb JSON cap + voice
   // messages with no mediaUrl at all used to 400). Returns null on failure.
-  function apiUpload(file) {
+  // XHR (not fetch) so the caller gets REAL upload progress: onProgress
+  // receives 0..1 (fraction sent) and the UI shows "% sent / % left".
+  function apiUpload(file, onProgress) {
     var token = getToken();
     if (!token) return Promise.resolve(null);
-    var fd = new FormData();
-    fd.append("file", file);
-    return fetch("/api/chat-v2/upload", { method: "POST", credentials: "same-origin", headers: { Authorization: "Bearer " + token }, body: fd })
-      .then(function (r) {
-        if (r.status === 401) { showGate(); return null; }
-        return r.json().catch(function () { return null; });
-      })
-      .then(function (j) { return (j && j.url) ? j : null; })
-      .catch(function () { apiDown = true; setOfflineNote(); return null; });
+    return new Promise(function (resolve) {
+      var fd = new FormData();
+      fd.append("file", file);
+      var xhr = new XMLHttpRequest();
+      xhr.open("POST", "/api/chat-v2/upload", true);
+      xhr.setRequestHeader("Authorization", "Bearer " + token);
+      xhr.withCredentials = true;
+      if (xhr.upload && typeof onProgress === "function") {
+        xhr.upload.onprogress = function (ev) {
+          if (ev.lengthComputable && ev.total > 0) onProgress(ev.loaded / ev.total);
+        };
+      }
+      xhr.onload = function () {
+        if (xhr.status === 401) { showGate(); resolve(null); return; }
+        var j = null;
+        try { j = JSON.parse(xhr.responseText || "null"); } catch (e) {}
+        resolve((j && j.url) ? j : null);
+      };
+      xhr.onerror = function () { apiDown = true; setOfflineNote(); resolve(null); };
+      try { xhr.send(fd); } catch (e) { apiDown = true; setOfflineNote(); resolve(null); }
+    });
   }
   function setOfflineNote() { var n = $("backend-note"); if (n) n.classList.toggle("hidden", !apiDown); var d = $("net-dot"); if (d) d.classList.toggle("offline", !navigator.onLine || apiDown); }
   function showGate() { var g = $("login-gate"); if (g) g.classList.remove("hidden"); var m = $("main"); if (m) m.classList.add("hidden"); }
@@ -309,6 +333,7 @@
     fetchThread(c);
     markRead(c);
     startPresencePoll(c);
+    startThreadPoll(c);
   }
   function updatePresenceLine(c) {
     var p = peerOf(c); if (!p) { $("thread-presence").textContent = ""; return; }
@@ -330,8 +355,9 @@
       api("/api/chat-v2/presence/" + encodeURIComponent(p.id)).then(function (j) {
         if (j) { state.presence[String(p.id)] = j; updatePresenceLine(state.openConv); }
       });
-    }, POLL_MS);
+    }, 5000);
   }
+  var lastAutoReadAt = 0;
   function fetchThread(c) {
     api("/api/chat-v2/conversations/" + encodeURIComponent(c.id) + "/messages").then(function (j) {
       if (!j) return;
@@ -339,9 +365,30 @@
       if (state.openConv && String(state.openConv.id) === String(c.id)) {
         state.threadMessages = msgs;
         renderThread(c);
+        // The other side is looking at this thread: mark their messages
+        // read as soon as they arrive here, so THEIR double tick turns
+        // blue within ~2s instead of only when I reopen the chat.
+        var hasUnreadPeer = msgs.some(function (m) { return String(m.senderId) !== String(me && me.id) && m.status !== "read"; });
+        if (hasUnreadPeer && Date.now() - lastAutoReadAt > 3000) {
+          lastAutoReadAt = Date.now();
+          markRead(c);
+        }
       }
     });
   }
+  // Fast thread poll (2s) while a chat is open: new messages appear on the
+  // other side within ~2s (zero-minute delay in practice — this app has no
+  // WebSocket, polling is the delivery path). Started/stopped with the thread.
+  var threadTimer = null;
+  function startThreadPoll(c) {
+    stopThreadPoll();
+    threadTimer = setInterval(function () {
+      if (!state.openConv || String(state.openConv.id) !== String(c.id)) { stopThreadPoll(); return; }
+      fetchThread(state.openConv);
+      pollIncomingCalls();
+    }, THREAD_POLL_MS);
+  }
+  function stopThreadPoll() { if (threadTimer) clearInterval(threadTimer); threadTimer = null; }
   function renderThread(c) {
     var body = $("thread-body"); body.innerHTML = "";
     state.threadMessages.forEach(function (m) { body.appendChild(msgNode(c, m)); });
@@ -509,7 +556,7 @@
     var mp = $("my-presence"); if (mp) { mp.textContent = navigator.onLine ? "online" : "offline"; mp.classList.toggle("presence-online", navigator.onLine); }
   }
   function heartbeat() {
-    // Presence heartbeat: POST /api/chat-v2/presence/heartbeat every 20s + once on load.
+    // Presence heartbeat: POST /api/chat-v2/presence/heartbeat every 10s + once on load.
     apiPost("/api/chat-v2/presence/heartbeat", {}).then(function (j) {
       if (j && j.lastSeen) { /* server confirms online */ }
     });
@@ -626,7 +673,13 @@
     if (!activeCall || !activeCall.id) return;
     api("/api/chat-v2/calls/" + encodeURIComponent(activeCall.id) + "/signal").then(function (sig) {
       if (!sig || !activeCall) return;
-      if (sig.status === "declined" || sig.status === "missed") { endCall(true); return; }
+      // A fresh call row is created with status "missed" (that is the
+      // "ringing" state) — ending on "missed" here killed EVERY call ~2s
+      // after it started, before the other side could answer. Only a real
+      // decline ends the call; "missed" ends it only once the row is
+      // stamped ended (age > 60s), which the ring timer also enforces.
+      if (sig.status === "declined") { endCall(true); return; }
+      if (sig.status === "missed" && (sig.endedAt || (sig.startedAt && Date.now() - new Date(sig.startedAt).getTime() > 60000))) { endCall(true); return; }
       if (activeCall.role === "caller" && sig.answer && !remoteDescSet && pc) {
         remoteDescSet = true;
         try { var p = pc.setRemoteDescription(new RTCSessionDescription(sig.answer)); if (p && p.catch) p.catch(function () {}); } catch (e) {}
@@ -873,6 +926,13 @@
     $("preview-quality").value = "hd";
     showSheet($("media-preview-sheet"));
   }
+  function setMediaProgress(frac) {
+    var wrap = $("media-progress"); if (!wrap) return;
+    wrap.classList.remove("hidden");
+    var pct = Math.round(frac * 100);
+    $("media-progress-bar").style.width = pct + "%";
+    $("media-progress-text").textContent = "Uploading… " + pct + "% sent · " + (100 - pct) + "% left";
+  }
   function sendPendingMedia() {
     var c = state.openConv; if (!c || !pendingMedia) return;
     var trim = Number($("opt-trim").value || 0);
@@ -883,7 +943,12 @@
     pendingMedia = null;
     hideSheets();
     // Upload the real file first — the message stores only the returned URL.
-    apiUpload(file).then(function (up) {
+    // Progress bar shows % sent / % left while it uploads.
+    setMediaProgress(0);
+    $("media-send-btn").disabled = true;
+    apiUpload(file, setMediaProgress).then(function (up) {
+      $("media-send-btn").disabled = false;
+      var wrap = $("media-progress"); if (wrap) wrap.classList.add("hidden");
       if (!up) { showModal("Send media", "<p>Upload failed — check your connection and try again.</p>", "OK"); return; }
       sendMessage(c, {
         body: caption || file.name,
@@ -894,35 +959,58 @@
       });
     });
   }
+  // ---------- voice recording: inline bar with LIVE seconds ----------
+  // The old build hid recording behind a generic modal with no timer at
+  // all — the user could not see that anything was recording. Now the
+  // composer shows a red recording bar with elapsed seconds (0:00, 0:01…),
+  // Stop & send, and Cancel. Upload shows its % in the same bar.
+  var voiceTimer = null, voiceStream = null, voiceCancelled = false;
+  function fmtRecSecs(ms) { var s = Math.floor(ms / 1000); return Math.floor(s / 60) + ":" + pad(s % 60); }
+  function showVoiceBar() { $("voice-rec-bar").classList.remove("hidden"); $("voice-rec-status").textContent = ""; }
+  function hideVoiceBar() { $("voice-rec-bar").classList.add("hidden"); if (voiceTimer) clearInterval(voiceTimer); voiceTimer = null; }
+  function stopVoiceTracks() { if (voiceStream) { voiceStream.getTracks().forEach(function (t) { t.stop(); }); voiceStream = null; } }
   function toggleVoice() {
     var c = state.openConv;
-    if (mediaRecorder && mediaRecorder.state === "recording") { mediaRecorder.stop(); return; }
+    if (mediaRecorder && mediaRecorder.state === "recording") { finishVoice(false); return; }
     if (!c) { showModal("Voice message", "<p>Open a chat first.</p>", "OK"); return; }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) { showModal("Voice message", "<p>Voice recording is not supported in this browser.</p>", "OK"); return; }
     navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
-      voiceChunks = []; voiceStart = Date.now();
+      voiceStream = stream;
+      voiceChunks = []; voiceStart = Date.now(); voiceCancelled = false;
       mediaRecorder = new MediaRecorder(stream);
       mediaRecorder.ondataavailable = function (e) { if (e.data.size) voiceChunks.push(e.data); };
       mediaRecorder.onstop = function () {
-        stream.getTracks().forEach(function (t) { t.stop(); });
+        stopVoiceTracks();
         $("btn-voice").classList.remove("recording");
         var secs = Math.max(1, Math.round((Date.now() - voiceStart) / 1000));
         var mime = (mediaRecorder && mediaRecorder.mimeType) || "audio/webm";
         mediaRecorder = null;
+        if (voiceCancelled) { hideVoiceBar(); return; }
         // Voice messages MUST carry the uploaded audio URL: an empty body
         // with no mediaUrl is rejected by the server (400) — that is why
         // voice messages never arrived before.
         var blob = new Blob(voiceChunks, { type: mime });
         var file = new File([blob], "voice-" + Date.now() + ".webm", { type: blob.type });
-        apiUpload(file).then(function (up) {
+        $("voice-rec-status").textContent = "Uploading… 0%";
+        apiUpload(file, function (frac) {
+          $("voice-rec-status").textContent = "Uploading… " + Math.round(frac * 100) + "%";
+        }).then(function (up) {
+          hideVoiceBar();
           if (!up) { showModal("Voice message", "<p>Upload failed — the voice message was not sent.</p>", "OK"); return; }
           sendMessage(c, { body: "", mediaType: "audio", mediaUrl: up.url, durationSec: secs });
         });
       };
       mediaRecorder.start();
       $("btn-voice").classList.add("recording");
-      showModal("Recording…", "<p>Tap OK to stop and send the voice message.</p>", "Stop & send", function () { if (mediaRecorder && mediaRecorder.state === "recording") mediaRecorder.stop(); });
+      showVoiceBar();
+      $("voice-rec-time").textContent = "0:00";
+      voiceTimer = setInterval(function () { $("voice-rec-time").textContent = fmtRecSecs(Date.now() - voiceStart); }, 250);
     }).catch(function () { showModal("Voice message", "<p>Microphone permission was denied.</p>", "OK"); });
+  }
+  function finishVoice(cancel) {
+    voiceCancelled = !!cancel;
+    if (mediaRecorder && mediaRecorder.state === "recording") { mediaRecorder.stop(); return; }
+    if (cancel) { stopVoiceTracks(); hideVoiceBar(); }
   }
 
   // ---------- groups: create with name + exact usernames + bio + DP ----------
@@ -1041,11 +1129,16 @@
       if (dpUrl) data.dpUrl = dpUrl;
       // POST /api/chat-v2/profile persists name (= username) + DP server-side
       // on the panel user, so the home dashboard and every chat show them.
-      apiPost("/api/chat-v2/profile", data).then(function (j) {
+      // apiRaw (not apiPost) so a 409 "username already taken" surfaces its
+    // real message instead of a generic "server did not answer".
+    apiRaw("/api/chat-v2/profile", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) }).then(function (r) {
+        var j = (r.status >= 200 && r.status < 300) ? r.data : null;
         if (j) {
           me = Object.assign({}, me, j);
           renderMyAvatar();
           $("settings-note").textContent = "Saved — shows on your panel dashboard and in chats.";
+        } else if (r.status === 409) {
+          $("settings-note").textContent = "That username is already taken — pick a different one.";
         } else {
           $("settings-note").textContent = "Could not save — the server did not answer. Nothing was changed.";
         }
@@ -1057,6 +1150,58 @@
     var el = $("my-avatar"); if (!el) return;
     var dp = me && me.dpUrl;
     el.innerHTML = dp ? '<img src="' + esc(dp) + '" alt="" />' : esc(initials(me && (me.name || me.username)));
+  }
+
+  // ---------- parent chrome: NO bell inside Chat V2 ----------
+  // The panel shell loads notifications-bell.js on EVERY route, so its
+  // fixed bell button floats above the Chat V2 iframe too, and some
+  // wrapper pages render overlay buttons over the iframe's top-left
+  // corner. Chat V2 hides them from inside this iframe (same origin):
+  // the bell by its id, and any wrapper overlay bar (the top-left bar
+  // that sits over the iframe). A MutationObserver re-hides them if the
+  // panel shell re-renders. The bell is restored when Chat V2 closes.
+  // No panel file is touched — this lives entirely in chat-v2/app.js.
+  var parentChromeObserver = null;
+  function hideParentChrome() {
+    try {
+      if (!window.top || window.top === window) return;
+      var doc = window.top.document;
+      var bell = doc.getElementById("a4c-notify-bell");
+      if (bell) bell.style.display = "none";
+      var frame = null;
+      try { frame = doc.querySelector('iframe[src="/chat-v2/index.html"], iframe[src^="/chat-v2/index.html?"]'); } catch (e) {}
+      if (frame && frame.parentElement) {
+        var bars = frame.parentElement.querySelectorAll("div[class*=\"top-2\"][class*=\"z-20\"]");
+        for (var i = 0; i < bars.length; i++) { bars[i].style.display = "none"; }
+      }
+    } catch (e) { /* cross-origin or no parent: nothing to hide */ }
+  }
+  function restoreParentChrome() {
+    try {
+      if (!window.top || window.top === window) return;
+      var bell = window.top.document.getElementById("a4c-notify-bell");
+      if (bell) bell.style.display = "";
+    } catch (e) {}
+  }
+  function watchParentChrome() {
+    hideParentChrome();
+    try {
+      if (!window.top || window.top === window || !window.top.document.body) return;
+      if (parentChromeObserver) return;
+      parentChromeObserver = new MutationObserver(function () { hideParentChrome(); });
+      parentChromeObserver.observe(window.top.document.body, { childList: true, subtree: true });
+    } catch (e) {}
+  }
+
+  // ---------- top-right three-dot menu: ONLY Link Device + Edit ----------
+  function handleTopMenu(act) {
+    hideSheets();
+    if (act === "close") return;
+    if (act === "link-device") {
+      showModal("Link Device", "<p>Coming soon.</p>", "OK");
+      return;
+    }
+    if (act === "edit") { openSettings(); return; }
   }
 
   // ---------- service worker: SYSTEM notifications when backgrounded/closed-tab ----------
@@ -1097,19 +1242,19 @@
     $("drawer-overlay").addEventListener("click", closeDrawer);
     // Header
     $("btn-camera").addEventListener("click", function () { switchTab("calls"); showModal("New call", "<p>Search an exact username or email first, then call from their chat.</p>", "OK"); });
-    // Top-right three-dot (thread header) AND the topbar ⋮ open the REAL
-    // panel sidebar drawer — no custom menu, no back button, no
-    // full-screen toggle. The drawer closes with its X, the overlay, or
-    // the same button again. Settings lives on my avatar (top bar).
-    $("thread-menu-btn").addEventListener("click", function (ev) { ev.stopPropagation(); toggleDrawer(); });
+    // Top-right three-dot (home header) opens ONLY the small V2 menu:
+    // Link Device + Edit. The green hamburger (top-left) is the one that
+    // opens the real panel sidebar drawer. There is NO three-dot in the
+    // thread header at all (removed from the HTML).
     var menuTop = $("btn-menu-top");
-    if (menuTop) menuTop.addEventListener("click", function (ev) { ev.stopPropagation(); toggleDrawer(); });
+    if (menuTop) menuTop.addEventListener("click", function (ev) { ev.stopPropagation(); showSheet($("top-menu")); });
+    document.querySelectorAll("#top-menu [data-top-act]").forEach(function (b) { b.addEventListener("click", function () { handleTopMenu(b.dataset.topAct); }); });
     $("my-avatar").addEventListener("click", openSettings);
     // Contact search (username OR email)
     $("contact-search-btn").addEventListener("click", searchUser);
     $("contact-search-input").addEventListener("keydown", function (e) { if (e.key === "Enter") searchUser(); });
     // Thread
-    $("thread-back").addEventListener("click", function () { state.openConv = null; if (presenceTimer) { clearInterval(presenceTimer); presenceTimer = null; } switchTab("chats"); renderChats(); });
+    $("thread-back").addEventListener("click", function () { state.openConv = null; stopThreadPoll(); if (presenceTimer) { clearInterval(presenceTimer); presenceTimer = null; } switchTab("chats"); renderChats(); });
     $("thread-peer").addEventListener("click", openRenameSheet);
     $("thread-avatar").addEventListener("click", openRenameSheet);
     $("btn-send").addEventListener("click", sendText);
@@ -1119,6 +1264,8 @@
     $("btn-attach").addEventListener("click", openAttach);
     $("btn-camera-send").addEventListener("click", function () { handleAttach("camera"); });
     $("btn-voice").addEventListener("click", toggleVoice);
+    $("voice-rec-stop").addEventListener("click", function () { finishVoice(false); });
+    $("voice-rec-cancel").addEventListener("click", function () { finishVoice(true); });
     $("media-send-btn").addEventListener("click", sendPendingMedia);
     document.querySelectorAll("#attach-sheet [data-attach]").forEach(function (b) { b.addEventListener("click", function () { handleAttach(b.dataset.attach); }); });
     document.querySelectorAll("#msg-menu [data-msg-act]").forEach(function (b) { b.addEventListener("click", function () { handleMsgAction(b.dataset.msgAct); }); });
@@ -1162,9 +1309,23 @@
     window.addEventListener("online", function () { apiDown = false; setOfflineNote(); flushOutbox(); pollAll(); });
     window.addEventListener("offline", function () { setOfflineNote(); });
     // Disconnect / close: stamp last-seen now (keepalive survives pagehide).
-    window.addEventListener("pagehide", sendOffline);
+    // Also: hidden for 1s (app backgrounded/closed on mobile) stamps
+    // offline too — the user must read offline within ~1s of closing, not
+    // after the heartbeat window lapses. Coming back cancels the timer.
+    var hiddenOfflineTimer = null;
+    window.addEventListener("pagehide", function () { sendOffline(); restoreParentChrome(); });
     window.addEventListener("beforeunload", sendOffline);
-    document.addEventListener("visibilitychange", function () { if (!document.hidden) { flushOutbox(); pollAll(); } });
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) {
+        if (hiddenOfflineTimer) clearTimeout(hiddenOfflineTimer);
+        hiddenOfflineTimer = setTimeout(function () { if (document.hidden) sendOffline(); }, 1000);
+      } else {
+        if (hiddenOfflineTimer) clearTimeout(hiddenOfflineTimer);
+        hiddenOfflineTimer = null;
+        heartbeat();
+        flushOutbox(); pollAll();
+      }
+    });
     // Deep link: panel Channels entry opens /chat-v2/index.html?view=channels
     var params = new URLSearchParams(window.location.search || "");
     var view = params.get("view");
@@ -1187,10 +1348,13 @@
         renderChats(); renderCalls(); renderUpdates();
         loadContacts();
         registerSW();
+        watchParentChrome(); // hide the panel bell + wrapper buttons while V2 is open
         heartbeat(); // once on load
         pollAll(); flushOutbox(); fetchCalls();
         setInterval(pollAll, POLL_MS);
         setInterval(heartbeat, HEARTBEAT_MS);
+        // Incoming calls ring within ~2s (not only on the 5s list poll).
+        setInterval(pollIncomingCalls, CALL_POLL_MS);
         if (view === "channels") switchTab("updates");
         if (navigator.serviceWorker && navigator.serviceWorker.controller) {
           try { navigator.serviceWorker.controller.postMessage({ type: "get-pending" }); } catch (e) {}

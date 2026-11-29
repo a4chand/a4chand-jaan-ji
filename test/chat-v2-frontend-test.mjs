@@ -84,15 +84,17 @@ check("drawer: Channels hidden from non-main-admin (mainAdminOnly flag + isMainA
 check("drawer: NO Back to Dashboard button, NO Fullscreen option in the drawer/menu code",
   !js.includes("Back to Dashboard") && !js.toLowerCase().includes("fullscreen"));
 
-// (6) Top-right three-dot (thread header + topbar) opens the REAL panel
-// drawer — the old custom menu (New Group / Link Device / Read All /
-// Settings) is gone; Settings now opens from my avatar.
-check("three-dot: thread ⋮ + topbar ⋮ both open the panel drawer, no custom menu sheet",
-  html.includes('id="thread-menu-btn"') && html.includes('id="btn-menu-top"') &&
-  !html.includes('id="thread-menu"') && !js.includes('data-act=') && !js.includes('thread-menu")') &&
-  js.includes("toggleDrawer"));
-check("three-dot: no Link Device / Read All custom-menu actions remain",
-  !js.includes("Link Device") && !js.includes('act === "read-all"') && !js.includes("Coming Soon"));
+// (6) Top-right three-dot (home header) shows ONLY Link Device + Edit.
+// The thread header has NO three-dot. The green hamburger (top-left)
+// is the one that opens the real panel sidebar drawer.
+check("three-dot: home top-right opens small menu with ONLY Link Device + Edit",
+  html.includes('id="btn-menu-top"') && html.includes('id="top-menu"') &&
+  html.includes('data-top-act="link-device"') && html.includes('data-top-act="edit"') &&
+  js.includes("handleTopMenu") && js.includes('showSheet($("top-menu"))'));
+check("three-dot: NO three-dot in the thread header",
+  !html.includes('id="thread-menu-btn"') && !js.includes("thread-menu-btn"));
+check("three-dot: Link Device shows Coming Soon (does not work), Edit opens Settings",
+  js.includes("Link Device") && js.includes("Coming soon") && js.includes("openSettings"));
 check("settings: my avatar opens Settings (replaces the old menu Settings item)",
   js.includes('my-avatar') && js.includes("addEventListener(\"click\", openSettings)") && js.includes("openSettings"));
 
@@ -129,9 +131,9 @@ check("edit: PATCH /api/chat-v2/messages/:id {body}; delete: POST .../delete {mo
   js.includes('{ mode: "for-me" }') && js.includes('{ mode: "for-everyone" }'));
 check("mark read on open: POST .../conversations/:id/read", js.includes('/read", {})') && js.includes("markRead"));
 
-// (11) Heartbeat uses /presence/heartbeat every 20s; 404 never flips the app offline.
-check("heartbeat: POST /api/chat-v2/presence/heartbeat every 20s + once on load",
-  js.includes("/api/chat-v2/presence/heartbeat") && js.includes("HEARTBEAT_MS = 20000") && js.includes("heartbeat(); // once on load"));
+// (11) Heartbeat uses /presence/heartbeat every 10s; 404 never flips the app offline.
+check("heartbeat: POST /api/chat-v2/presence/heartbeat every 10s + once on load",
+  js.includes("/api/chat-v2/presence/heartbeat") && js.includes("HEARTBEAT_MS = 10000") && js.includes("heartbeat(); // once on load"));
 check("no old heartbeat endpoint: /api/chat-v2/heartbeat (bare) never called",
   !js.includes('"/api/chat-v2/heartbeat"'));
 check("404 handling: single-endpoint 404 marks feature unavailable, does not flip apiDown",
@@ -195,9 +197,17 @@ check("unread badges: per-chat unread-badge from server unreadCount + tab badge"
   js.includes("unreadCount") && js.includes("unread-badge") && html.includes("tab-badge-chats"));
 
 // (20) Polling + offline queue + presence poll in thread.
-check("polling: conversations + notifications every 15s + visibilitychange",
-  js.includes("/api/notifications") && js.includes("POLL_MS = 15000") && js.includes("visibilitychange"));
-check("presence poll: GET /api/chat-v2/presence/:peerId every 15s in open thread",
+// List polls every 5s, the OPEN THREAD re-fetches every 2s (zero-minute
+// delivery in practice), incoming calls poll every 2s.
+check("polling: conversations + notifications every 5s + visibilitychange",
+  js.includes("/api/notifications") && js.includes("POLL_MS = 5000") && js.includes("visibilitychange"));
+check("polling: open thread re-fetches every 2s (fast thread poll)",
+  js.includes("THREAD_POLL_MS = 2000") && js.includes("startThreadPoll") && js.includes("stopThreadPoll"));
+check("polling: incoming calls polled every 2s, not only on the list poll",
+  js.includes("CALL_POLL_MS = 2000") && js.includes("setInterval(pollIncomingCalls, CALL_POLL_MS)"));
+check("polling: open thread auto-marks peer messages read (blue tick within ~2s)",
+  js.includes("lastAutoReadAt") && js.includes("hasUnreadPeer"));
+check("presence poll: GET /api/chat-v2/presence/:peerId every 5s in open thread",
   js.includes("/api/chat-v2/presence/") && js.includes("startPresencePoll"));
 check("offline queue: per-user outbox flushed on online", js.includes("outbox") && js.includes('addEventListener("online"') && js.includes("flushOutbox"));
 
@@ -237,13 +247,36 @@ check("media: voice message uploads the recorded blob and sends its URL (never e
 check("media: audio renders a player, document renders a download link",
   js.includes("msg-audio") && js.includes("<audio") && js.includes("msg-doc") && js.includes("download"));
 check("profile: Settings saves via POST /api/chat-v2/profile (name/username/dpUrl), DP uploaded, avatar re-rendered",
-  js.includes('apiPost("/api/chat-v2/profile"') && js.includes("renderMyAvatar") && !js.includes("/api/auth/profile") &&
-  js.includes("Saved — shows on your panel dashboard and in chats."));
+  js.includes('"/api/chat-v2/profile"') && js.includes("renderMyAvatar") && !js.includes("/api/auth/profile") &&
+  js.includes("Saved — shows on your panel dashboard and in chats.") && js.includes("already taken"));
 check("notifications: in-app toast for new messages/calls while open (no bell), SW path kept",
   html.includes('id="notify-toast"') && js.includes("showToast") && js.includes("notify-toast") && js.includes("notifySystem") &&
   !html.includes("btn-bell") && !js.includes("btn-bell"));
 check("notifications: pending fan-out keeps refType so toasts open the right chat/call",
   js.includes("refType: p.refType") && js.includes('refType === "chat_v2_call"'));
+
+// (24) Fix round 2026-11-29: voice bar, upload progress, call-signal bug,
+// parent-chrome hiding (no bell in V2), offline-within-1s.
+check("voice: inline recording bar with LIVE seconds (no modal timer)",
+  html.includes('id="voice-rec-bar"') && html.includes('id="voice-rec-time"') &&
+  html.includes('id="voice-rec-stop"') && html.includes('id="voice-rec-cancel"') &&
+  js.includes("voice-rec-time") && js.includes("fmtRecSecs") && js.includes("finishVoice"));
+check("voice: recording bar styled (red pulsing dot + timer)",
+  css.includes(".voice-rec-bar") && css.includes(".rec-dot") && css.includes("rec-pulse"));
+check("upload: XHR with real progress events (fetch has no upload progress)",
+  js.includes("new XMLHttpRequest()") && js.includes("upload.onprogress") && js.includes("onProgress"));
+check("upload: media progress bar shows % sent / % left",
+  html.includes('id="media-progress"') && html.includes('id="media-progress-bar"') &&
+  html.includes('id="media-progress-text"') && js.includes("setMediaProgress") && css.includes(".media-progress-bar"));
+check("calls: fresh-call status 'missed' must NOT end the call (was the ~2s hangup bug)",
+  js.includes('sig.status === "declined"') && !js.includes('sig.status === "declined" || sig.status === "missed"'));
+check("calls: incoming calls polled on their own fast interval",
+  js.includes("setInterval(pollIncomingCalls, CALL_POLL_MS)"));
+check("no bell in V2: parent shell bell + wrapper overlay bar hidden from the iframe",
+  js.includes("hideParentChrome") && js.includes("a4c-notify-bell") && js.includes("watchParentChrome") &&
+  js.includes("MutationObserver"));
+check("presence: hidden-for-1s stamps offline (no 60s linger)",
+  js.includes("hiddenOfflineTimer") && js.includes("setTimeout(function () { if (document.hidden) sendOffline(); }, 1000)"));
 
 // ---------- live serve check (static server mimicking server.mjs file serving) ----------
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };

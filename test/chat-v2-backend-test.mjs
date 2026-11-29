@@ -203,10 +203,15 @@ r = await req("GET", `/api/chat-v2/conversations/${dm2Id}/messages`, admin.token
 check("(d) tick: read (blue) after recipient marks read", r.json?.messages?.[0]?.status === "read", `got ${JSON.stringify(r.json?.messages?.map((m) => m.status))}`);
 r = await req("GET", "/api/chat-v2/unread", u2.token);
 check("(d) unread cleared after read", r.json?.totalUnread === 0, `got ${JSON.stringify(r.json)}`);
-// online recipient: heartbeat -> delivered immediately on sender's view.
+// Delivered must NOT come from merely being online: heartbeat alone must
+// leave the tick at "sent" — only an actual fetch delivers. (This was the
+// false double-tick bug: senders saw double ticks for users who never
+// received anything, because "online" counted as delivered.)
 await req("POST", "/api/chat-v2/presence/heartbeat", u1.token);
+await req("POST", `/api/chat-v2/conversations/${dmId}/messages`, admin.token, { body: "online-only tick test" });
 r = await req("GET", `/api/chat-v2/conversations/${dmId}/messages`, admin.token);
-check("(d) tick: delivered while recipient online (heartbeat)", r.json?.messages?.[0]?.status === "delivered", `got ${JSON.stringify(r.json?.messages?.map((m) => m.status))}`);
+const lastMsg = r.json?.messages?.[r.json.messages.length - 1];
+check("(d) tick: still SENT after recipient heartbeat only (online != delivered)", lastMsg?.status === "sent", `got ${JSON.stringify(r.json?.messages?.map((m) => m.status))}`);
 
 // ---------- (e) presence ----------
 r = await req("POST", "/api/chat-v2/presence/heartbeat", u1.token);
@@ -497,7 +502,10 @@ if (r.json?.filename) uploadedFiles.push(r.json.filename);
 r = await reqRaw(picUrl, u1.token);
 check("(y) GET uploaded picture 200 + image/png", r.status === 200 && (r.type || "").includes("image/png"), `got ${r.status} ${r.type}`);
 r = await reqRaw(picUrl, null);
-check("(y) GET media without token: 401", r.status === 401, `got ${r.status}`);
+// Media is a public capability URL on purpose: <img>/<video>/<audio> tags
+// cannot send a Bearer token, so auth here broke every picture/video/
+// voice/DP on the recipient side (only the filename text showed).
+check("(y) GET media without token: 200 (public capability URL, random name)", r.status === 200 && (r.type || "").includes("image/png"), `got ${r.status} ${r.type}`);
 r = await req("POST", `/api/chat-v2/conversations/${dmId}/messages`, u1.token, { body: "pic", mediaType: "image", mediaUrl: picUrl });
 check("(y) send picture message 201 with mediaUrl", r.status === 201 && r.json?.mediaUrl === picUrl, `got ${r.status} ${r.text.slice(0, 200)}`);
 r = await req("GET", `/api/chat-v2/conversations/${dmId}/messages`, admin.token);

@@ -5,7 +5,7 @@
  *
  * How it works (no Firebase needed for this layer):
  *  - The page polls /api/notifications + /api/chat-v2/conversations every
- *    15s; when document.hidden it forwards NEW items to this worker, which
+ *    5s; when document.hidden it forwards NEW items to this worker, which
  *    shows a system Notification (with a Reply action where supported).
  *  - 'push' events (once the backend sends Web Push / FCM) are shown too.
  *  - 'periodicsync' (chat-v2-poll) re-fetches the pending queue while the
