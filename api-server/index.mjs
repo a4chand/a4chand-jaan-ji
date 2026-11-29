@@ -70883,12 +70883,16 @@ var insertApprovedSlotsItemSchema = createInsertSchema(approvedSlotsItemsTable).
 // Draft Orders: a saved Multi-Panel order form, exactly as filled (the
 // whole form state is stored as one JSON payload, same shape as the
 // Multi-Panel "SAVE" local copy). Drafts belong to the user who saved
-// them; admins see all drafts. No seed rows.
+// them. Visibility (admin-set): "private" (owner + admins only),
+// "everyone" (all users see it), "selected" (only the users listed in
+// shared_user_ids, plus owner + admins). No seed rows.
 var draftOrdersTable = pgTable("draft_orders", {
   id: serial("id").primaryKey(),
   userId: integer("user_id").notNull(),
   campaignName: text("campaign_name").notNull(),
   payload: text("payload").notNull().default("{}"),
+  visibility: text("visibility").notNull().default("private"),
+  sharedUserIds: text("shared_user_ids").notNull().default("[]"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
 });
@@ -72776,11 +72780,34 @@ async function ensureApprovedSlotsItems() {
 // src/routes/draft-orders.ts
 // Draft Orders: save a whole Multi-Panel order form as a draft, list it,
 // reopen it (GET one returns the full payload), update it, delete it.
-// Any logged-in user can save drafts; a user sees only their own drafts,
-// an admin sees all of them. Deleting happens automatically on the client
-// after a draft is placed/executed from the reopened form.
+// Visibility: a draft is visible to its owner, to admins, and — when the
+// admin who saved it chose so — to everyone or to selected users.
+// A normal user sees only their own drafts plus admin drafts shared with
+// everyone or specifically with them. Only an admin can set or change a
+// draft's visibility. Deleting happens automatically on the client after
+// a draft is placed/executed from the reopened form.
 var draftOrders_default = (() => {
   var router = (0, import_express8.Router)();
+  function parseSharedIds(row) {
+    try {
+      var v = JSON.parse(row.sharedUserIds || "[]");
+      return Array.isArray(v) ? v.map(Number).filter(Number.isSafeInteger) : [];
+    } catch {
+      return [];
+    }
+  }
+  function normVisibility(v) {
+    return v === "everyone" || v === "selected" ? v : "private";
+  }
+  function canSeeDraft(user, row) {
+    if (user.role === "admin") return true;
+    if (row.userId === user.id) return true;
+    if (row.visibility === "everyone") return true;
+    return row.visibility === "selected" && parseSharedIds(row).includes(user.id);
+  }
+  function canEditDraft(user, row) {
+    return user.role === "admin" || row.userId === user.id;
+  }
   function toPublicDraft(row) {
     var payload = {};
     try {
@@ -72794,18 +72821,22 @@ var draftOrders_default = (() => {
       campaignName: row.campaignName,
       payload,
       videoUrl: typeof payload.videoUrl === "string" ? payload.videoUrl : "",
+      visibility: row.visibility || "private",
+      sharedUserIds: parseSharedIds(row),
       createdAt: row.createdAt,
       updatedAt: row.updatedAt
     };
   }
-  function canAccess(user, row) {
-    return user.role === "admin" || row.userId === user.id;
-  }
   router.get("/", requireAuth, async (req, res) => {
     try {
       var user = req.user;
-      var rows = user.role === "admin" ? await db.select().from(draftOrdersTable).orderBy(desc(draftOrdersTable.createdAt)) : await db.select().from(draftOrdersTable).where(eq(draftOrdersTable.userId, user.id)).orderBy(desc(draftOrdersTable.createdAt));
-      res.json(rows.map(toPublicDraft));
+      var rows = await db.select().from(draftOrdersTable).orderBy(desc(draftOrdersTable.createdAt));
+      var owner = typeof req.query?.owner === "string" ? req.query.owner : "";
+      if (user.role === "admin") {
+        if (owner === "me") rows = rows.filter((r) => r.userId === user.id);
+        else if (/^\d+$/.test(owner)) rows = rows.filter((r) => r.userId === Number(owner));
+      }
+      res.json(rows.filter((r) => canSeeDraft(user, r)).map(toPublicDraft));
     } catch (err) {
       logger.error({ err }, "Failed to list draft orders");
       res.status(500).json({ error: "Could not load draft orders" });
@@ -72820,10 +72851,20 @@ var draftOrders_default = (() => {
         res.status(400).json({ error: "Order data is required" });
         return;
       }
+      var visibility = "private";
+      var sharedUserIds = [];
+      if (user.role === "admin") {
+        visibility = normVisibility(req.body?.visibility);
+        if (Array.isArray(req.body?.sharedUserIds)) {
+          sharedUserIds = req.body.sharedUserIds.map(Number).filter(Number.isSafeInteger);
+        }
+      }
       var [row] = await db.insert(draftOrdersTable).values({
         userId: user.id,
         campaignName: campaignName || `MULTI-${Date.now()}`,
-        payload: JSON.stringify(payload)
+        payload: JSON.stringify(payload),
+        visibility,
+        sharedUserIds: JSON.stringify(sharedUserIds)
       }).returning();
       res.status(201).json(toPublicDraft(row));
     } catch (err) {
@@ -72840,7 +72881,7 @@ var draftOrders_default = (() => {
         return;
       }
       var [row] = await db.select().from(draftOrdersTable).where(eq(draftOrdersTable.id, id));
-      if (!row || !canAccess(user, row)) {
+      if (!row || !canSeeDraft(user, row)) {
         res.status(404).json({ error: "Draft order not found" });
         return;
       }
@@ -72859,17 +72900,28 @@ var draftOrders_default = (() => {
         return;
       }
       var [existing] = await db.select().from(draftOrdersTable).where(eq(draftOrdersTable.id, id));
-      if (!existing || !canAccess(user, existing)) {
+      if (!existing || !canEditDraft(user, existing)) {
         res.status(404).json({ error: "Draft order not found" });
         return;
       }
       var campaignName = typeof req.body?.campaignName === "string" ? req.body.campaignName.trim() : "";
       var payload = req.body?.payload;
-      var [row] = await db.update(draftOrdersTable).set({
+      var set = {
         campaignName: campaignName || existing.campaignName,
         payload: payload && typeof payload === "object" ? JSON.stringify(payload) : existing.payload,
         updatedAt: new Date()
-      }).where(eq(draftOrdersTable.id, id)).returning();
+      };
+      if (req.body?.visibility !== void 0 || req.body?.sharedUserIds !== void 0) {
+        if (user.role !== "admin") {
+          res.status(403).json({ error: "Only an admin can change draft visibility" });
+          return;
+        }
+        set.visibility = normVisibility(req.body.visibility);
+        if (Array.isArray(req.body.sharedUserIds)) {
+          set.sharedUserIds = JSON.stringify(req.body.sharedUserIds.map(Number).filter(Number.isSafeInteger));
+        }
+      }
+      var [row] = await db.update(draftOrdersTable).set(set).where(eq(draftOrdersTable.id, id)).returning();
       res.json(toPublicDraft(row));
     } catch (err) {
       logger.error({ err }, "Failed to update draft order");
@@ -72885,7 +72937,7 @@ var draftOrders_default = (() => {
         return;
       }
       var [existing] = await db.select().from(draftOrdersTable).where(eq(draftOrdersTable.id, id));
-      if (!existing || !canAccess(user, existing)) {
+      if (!existing || !canEditDraft(user, existing)) {
         res.status(404).json({ error: "Draft order not found" });
         return;
       }
@@ -72906,9 +72958,13 @@ async function ensureDraftOrders() {
           "user_id" integer NOT NULL,
           "campaign_name" text NOT NULL,
           "payload" text DEFAULT '{}' NOT NULL,
+          "visibility" text DEFAULT 'private' NOT NULL,
+          "shared_user_ids" text DEFAULT '[]' NOT NULL,
           "created_at" timestamp with time zone DEFAULT now() NOT NULL,
           "updated_at" timestamp with time zone DEFAULT now() NOT NULL
         )`);
+    await db.execute(sql`ALTER TABLE "draft_orders" ADD COLUMN IF NOT EXISTS "visibility" text DEFAULT 'private' NOT NULL`);
+    await db.execute(sql`ALTER TABLE "draft_orders" ADD COLUMN IF NOT EXISTS "shared_user_ids" text DEFAULT '[]' NOT NULL`);
   } catch (err) {
     logger.error({ err }, "Failed to ensure draft_orders table");
   }
