@@ -75,8 +75,10 @@ child = spawn("node", ["api-server/index.mjs"], {
 });
 child.stdout.pipe(logStream);
 child.stderr.pipe(logStream);
+const uploadedFiles = []; // chat-v2 media files created by section (y); removed in cleanup
 const cleanup = () => {
   try { child.kill("SIGTERM"); } catch {}
+  for (const f of uploadedFiles) { try { fs.unlinkSync(path.join(REPO, "uploads", "chat-v2", f)); } catch {} }
   try { sh(`sudo -n -u postgres dropdb --if-exists ${DB}`); } catch {}
   try { sh(`sudo -n -u postgres dropuser --if-exists ${ROLE}`); } catch {}
 };
@@ -103,6 +105,23 @@ async function notifs(token) {
   const r = await req("GET", "/api/notifications", token);
   if (r.status !== 200) throw new Error(`GET notifications failed: ${r.status} ${r.text}`);
   return r.json;
+}
+async function reqForm(path, token, blob, filename) {
+  const fd = new FormData();
+  fd.append("file", blob, filename);
+  const headers = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(BASE + path, { method: "POST", headers, body: fd });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch {}
+  return { status: res.status, json, text };
+}
+async function reqRaw(path, token) {
+  const headers = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(BASE + path, { headers });
+  return { status: res.status, text: await res.text(), type: res.headers.get("content-type") };
 }
 const countKind = (list, kind, refId) => list.notifications.filter((n) => n.kind === kind && (refId === undefined || n.refId === refId)).length;
 
@@ -422,6 +441,107 @@ r = await req("POST", "/api/chat-v2/status", u1.token, {});
 check("(v) status with neither caption nor media: 400", r.status === 400, `got ${r.status}`);
 r = await req("GET", "/api/chat-v2/status", admin.token);
 check("(v) status list shows caption-only post", r.status === 200 && r.json?.some((s) => s.caption === "text only status"));
+
+// ---------- (w) calls: signalling round-trip + incoming only for callee ----------
+r = await req("POST", "/api/chat-v2/calls", admin.token, { conversationId: dmId, kind: "video" });
+check("(w) call invite 201 ringing (video)", r.status === 201 && r.json?.ringing === true && r.json?.kind === "video", `got ${r.status} ${r.text.slice(0, 160)}`);
+const sigCallId = r.json?.id;
+r = await req("GET", "/api/chat-v2/calls/incoming", u1.token);
+check("(w) incoming: callee sees the ringing call + caller name", r.status === 200 && r.json?.some((c) => c.id === sigCallId && c.ringing === true && c.callerName === "A4CHAND Admin"), `got ${r.status} ${JSON.stringify(r.json)}`);
+r = await req("GET", "/api/chat-v2/calls/incoming", u2.token);
+check("(w) incoming: a third user does NOT see it", r.status === 200 && !r.json?.some((c) => c.id === sigCallId), `got ${JSON.stringify(r.json)}`);
+r = await req("GET", "/api/chat-v2/calls/incoming", admin.token);
+check("(w) incoming: the caller does NOT see their own invite", r.status === 200 && !r.json?.some((c) => c.id === sigCallId));
+r = await req("POST", `/api/chat-v2/calls/${sigCallId}/offer`, admin.token, { sdp: "v=0\r\no=caller 0 0 IN IP4 127.0.0.1" });
+check("(w) POST /offer by caller 200", r.status === 200 && r.json?.offer?.sdp?.startsWith("v=0"), `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("POST", `/api/chat-v2/calls/${sigCallId}/offer`, u1.token, { sdp: "v=0\r\no=callee" });
+check("(w) POST /offer by callee: 403", r.status === 403, `got ${r.status}`);
+r = await req("GET", `/api/chat-v2/calls/${sigCallId}/signal`, u1.token);
+check("(w) GET /signal as callee: offer present, answer null", r.status === 200 && r.json?.offer?.sdp?.includes("o=caller") && r.json?.answer === null, `got ${r.status} ${r.text.slice(0, 200)}`);
+r = await req("GET", `/api/chat-v2/calls/${sigCallId}/signal`, u2.token);
+check("(w) GET /signal as non-party: 403", r.status === 403, `got ${r.status}`);
+r = await req("POST", `/api/chat-v2/calls/${sigCallId}/answer`, u1.token, { sdp: "v=0\r\no=callee 0 0 IN IP4 127.0.0.1" });
+check("(w) POST /answer by callee 200", r.status === 200 && r.json?.answer?.sdp?.includes("o=callee"), `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("POST", `/api/chat-v2/calls/${sigCallId}/answer`, admin.token, { sdp: "v=0\r\no=caller" });
+check("(w) POST /answer by caller: 403", r.status === 403, `got ${r.status}`);
+r = await req("POST", `/api/chat-v2/calls/${sigCallId}/ice`, admin.token, { candidate: { candidate: "candidate:1 1 udp 1 127.0.0.1 9 typ host", sdpMid: "0" } });
+check("(w) POST /ice by caller 200, count 1", r.status === 200 && r.json?.iceCount === 1, `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("POST", `/api/chat-v2/calls/${sigCallId}/ice`, u1.token, { candidate: "candidate:2 1 udp 1 127.0.0.1 9 typ host" });
+check("(w) POST /ice by callee 200, count 2", r.status === 200 && r.json?.iceCount === 2, `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("GET", `/api/chat-v2/calls/${sigCallId}/signal`, admin.token);
+check("(w) GET /signal as caller: answer + both ICE candidates", r.status === 200 && r.json?.answer?.sdp?.includes("o=callee") && Array.isArray(r.json?.ice) && r.json.ice.length === 2, `got ${r.status} ${r.text.slice(0, 300)}`);
+r = await req("POST", `/api/chat-v2/calls/${sigCallId}/ice`, u2.token, { candidate: "candidate:3" });
+check("(w) POST /ice as non-party: 403", r.status === 403, `got ${r.status}`);
+r = await req("PATCH", `/api/chat-v2/calls/${sigCallId}`, u1.token, { status: "answered" });
+check("(w) callee PATCH answered 200", r.status === 200 && r.json?.status === "answered", `got ${r.status}`);
+r = await req("GET", "/api/chat-v2/calls/incoming", u1.token);
+check("(w) incoming: answered call no longer rings", r.status === 200 && !r.json?.some((c) => c.id === sigCallId));
+
+// ---------- (x) presence: offline stamps last-seen at disconnect ----------
+// u1 heartbeat was sent in (e)/(n) but may have aged out; re-heartbeat first.
+r = await req("POST", "/api/chat-v2/presence/heartbeat", u1.token);
+check("(x) heartbeat re-arms online", r.status === 200 && r.json?.isOnline === true, `got ${r.status}`);
+r = await req("POST", "/api/chat-v2/presence/offline", u1.token, {});
+check("(x) POST /presence/offline 200 + isOnline false + lastSeen", r.status === 200 && r.json?.isOnline === false && !!r.json?.lastSeen, `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("GET", `/api/chat-v2/presence/${u1.user.id}`, admin.token);
+const offAgeMs = r.json?.lastSeen ? Date.now() - new Date(r.json.lastSeen).getTime() : 1e9;
+check("(x) presence after offline: offline + lastSeen within seconds (date+time+seconds)", r.status === 200 && r.json?.isOnline === false && offAgeMs < 10000 && /\d{2}:\d{2}:\d{2}/.test(new Date(r.json.lastSeen).toISOString().slice(11, 19)), `got ${JSON.stringify(r.json)} ageMs=${offAgeMs}`);
+await req("POST", "/api/chat-v2/presence/heartbeat", u1.token); // restore online for later sections
+
+// ---------- (y) media upload: picture / voice / document persist + render ----------
+const pngBytes = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+r = await reqForm("/api/chat-v2/upload", u1.token, new Blob([pngBytes], { type: "image/png" }), "pic.png");
+check("(y) upload picture 201 + media URL", r.status === 201 && typeof r.json?.url === "string" && r.json.url.startsWith("/api/chat-v2/media/"), `got ${r.status} ${r.text.slice(0, 200)}`);
+const picUrl = r.json?.url;
+if (r.json?.filename) uploadedFiles.push(r.json.filename);
+r = await reqRaw(picUrl, u1.token);
+check("(y) GET uploaded picture 200 + image/png", r.status === 200 && (r.type || "").includes("image/png"), `got ${r.status} ${r.type}`);
+r = await reqRaw(picUrl, null);
+check("(y) GET media without token: 401", r.status === 401, `got ${r.status}`);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/messages`, u1.token, { body: "pic", mediaType: "image", mediaUrl: picUrl });
+check("(y) send picture message 201 with mediaUrl", r.status === 201 && r.json?.mediaUrl === picUrl, `got ${r.status} ${r.text.slice(0, 200)}`);
+r = await req("GET", `/api/chat-v2/conversations/${dmId}/messages`, admin.token);
+check("(y) peer thread shows the picture mediaUrl", r.status === 200 && r.json?.messages?.some((m) => m.mediaType === "image" && m.mediaUrl === picUrl), `got ${r.status}`);
+r = await reqForm("/api/chat-v2/upload", u1.token, new Blob([Buffer.from("fake-opus-audio-bytes")], { type: "audio/webm" }), "voice.webm");
+check("(y) upload voice audio 201", r.status === 201 && typeof r.json?.url === "string", `got ${r.status} ${r.text.slice(0, 160)}`);
+const voiceUrl = r.json?.url;
+if (r.json?.filename) uploadedFiles.push(r.json.filename);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/messages`, u1.token, { body: "", mediaType: "audio", mediaUrl: voiceUrl, durationSec: 7 });
+check("(y) send voice message (empty body + mediaUrl) 201 — no longer 400", r.status === 201 && r.json?.mediaUrl === voiceUrl && r.json?.durationSec === 7, `got ${r.status} ${r.text.slice(0, 200)}`);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/messages`, u1.token, { body: "", mediaType: "audio", durationSec: 7 });
+check("(y) voice message with NO media at all still 400", r.status === 400, `got ${r.status}`);
+r = await req("GET", `/api/chat-v2/conversations/${dmId}/messages`, admin.token);
+check("(y) peer thread shows the voice message + duration", r.status === 200 && r.json?.messages?.some((m) => m.mediaType === "audio" && m.mediaUrl === voiceUrl && m.durationSec === 7));
+r = await reqForm("/api/chat-v2/upload", u1.token, new Blob(["hello document"], { type: "text/plain" }), "notes.txt");
+check("(y) upload document 201", r.status === 201 && typeof r.json?.url === "string", `got ${r.status} ${r.text.slice(0, 160)}`);
+const docUrl = r.json?.url;
+if (r.json?.filename) uploadedFiles.push(r.json.filename);
+r = await req("POST", `/api/chat-v2/conversations/${dmId}/messages`, u1.token, { body: "notes.txt", mediaType: "document", mediaUrl: docUrl });
+check("(y) send document message 201 with mediaUrl", r.status === 201 && r.json?.mediaUrl === docUrl, `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await reqForm("/api/chat-v2/upload", u1.token, new Blob(["MZ"], { type: "application/x-msdownload" }), "evil.exe");
+check("(y) upload .exe rejected 400", r.status === 400, `got ${r.status} ${r.text.slice(0, 120)}`);
+r = await reqForm("/api/chat-v2/upload", null, new Blob([pngBytes], { type: "image/png" }), "pic.png");
+check("(y) upload without token: 401", r.status === 401, `got ${r.status}`);
+
+// ---------- (z) profile: DP / username / name persist server-side ----------
+r = await req("POST", "/api/chat-v2/profile", u1.token, { username: "Test User 1", name: "Test User 1", dpUrl: "https://example.com/dp1.png" });
+check("(z) POST /api/chat-v2/profile 200 + dpUrl saved", r.status === 200 && r.json?.dpUrl === "https://example.com/dp1.png" && r.json?.username === "Test User 1", `got ${r.status} ${r.text.slice(0, 200)}`);
+r = await req("GET", "/api/auth/me", u1.token);
+check("(z) /api/auth/me (panel dashboard source) shows saved name + avatarUrl", r.status === 200 && r.json?.name === "Test User 1" && r.json?.avatarUrl === "https://example.com/dp1.png", `got ${r.status} ${r.text.slice(0, 200)}`);
+r = await req("GET", "/api/chat-v2/me", u1.token);
+check("(z) /api/chat-v2/me shows saved dpUrl", r.status === 200 && r.json?.dpUrl === "https://example.com/dp1.png", `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("GET", "/api/chat-v2/conversations", admin.token);
+check("(z) chat peer view shows saved DP", r.json?.find((c) => c.id === dmId)?.peer?.dpUrl === "https://example.com/dp1.png", `got ${JSON.stringify(r.json?.find((c) => c.id === dmId)?.peer)}`);
+r = await req("POST", "/api/auth/profile", u1.token, { name: "Test User 1", username: "Test User 1" });
+check("(z) POST /api/auth/profile alias 200 (old app.js endpoint)", r.status === 200 && r.json?.username === "Test User 1", `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("POST", "/api/chat-v2/profile", u1.token, { username: "Test User 2" });
+check("(z) profile rename to another user's exact name: 409", r.status === 409, `got ${r.status}`);
+r = await req("POST", "/api/chat-v2/profile", u1.token, {});
+check("(z) profile with nothing to update: 400", r.status === 400, `got ${r.status}`);
+r = await req("POST", "/api/chat-v2/profile", u1.token, { username: "Test User 1", dpUrl: "" });
+check("(z) restore name + clear DP 200", r.status === 200 && r.json?.dpUrl === null, `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("GET", "/api/auth/me", u1.token);
+check("(z) restore: /api/auth/me avatarUrl cleared", r.status === 200 && r.json?.avatarUrl === null, `got ${r.status} ${r.text.slice(0, 160)}`);
 
 // ---------- (l) FCM unconfigured: server logged it once, never threw ----------
 await new Promise((r) => setTimeout(r, 300));

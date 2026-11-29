@@ -68,21 +68,33 @@ check("no back-to-dashboard / back-to-panel / fullscreen control in chat-v2 file
 check("no minimize UI anywhere in chat-v2 files",
   !html.toLowerCase().includes("minimize") && !js.toLowerCase().includes("minimize") && !css.toLowerCase().includes("minimize"));
 
-// (5) Green hamburger + slide-in panel drawer with ALL panel routes.
+// (5) Green hamburger + slide-in REAL panel drawer (same items/order/routes
+// as the panel sidebar; Channels main-admin-only; Orders is a group).
 check("hamburger: green ☰ button top-left (btn-hamburger)", html.includes('id="btn-hamburger"') && html.includes("☰") && css.includes(".hamburger") && css.includes("25d366"));
-check("drawer: panel-drawer + overlay, closes on overlay/hamburger",
-  html.includes('id="panel-drawer"') && html.includes('id="drawer-overlay"') && js.includes("toggleDrawer") && js.includes("closeDrawer") && js.includes("drawer-overlay"));
-check("drawer: lists ALL panel routes incl Dashboard/Chat/Channels/Editors/Slots/Orders/Panels/Bot Safety/History/Help/Panel Home",
-  ["Dashboard", "Chat", "Channels", "Editors & Updates", "Slot Generator", "New Slots", "Approved Slots", "Draft Orders", "Scheduled Orders", "Multi-Panel Orders", "Auto Orders", "Ratio Orders", "Custom Orders", "Panels", "Bot Safety", "History", "Help Center", "Panel Home"].every((r) => js.includes('"' + r + '"')) &&
-  js.includes('"/dashboard"') && js.includes('"/chat"') && js.includes('"/editors"') && js.includes('"/orders/scheduled"') && js.includes('"/orders/multi-panel"') && js.includes('"/orders/auto"') && js.includes('"/orders/ratio"') && js.includes('"/orders/custom"') &&
+check("drawer: panel-drawer + overlay, closes on overlay/hamburger/X",
+  html.includes('id="panel-drawer"') && html.includes('id="drawer-overlay"') && html.includes('id="drawer-close"') && html.includes("✕") && js.includes("toggleDrawer") && js.includes("closeDrawer") && js.includes("drawer-overlay"));
+check("drawer: REAL panel sidebar items in panel order incl Chat V2 + Orders group + Panel Home",
+  ["Dashboard", "Bot Safety", "Panels", "Orders", "Draft Orders", "Slot Generator", "Chat", "Chat V2", "Channels", "Editors & Updates", "New Slots", "Approved Slots", "History", "Help Center", "Panel Home"].every((r) => js.includes('"' + r + '"')) &&
+  js.includes('"/dashboard"') && js.includes('"/bot-safety"') && js.includes('"/panels"') && js.includes('"/chat-v2"') &&
+  js.includes('"/orders/scheduled"') && js.includes('"/orders/multi-panel"') && js.includes('"/orders/auto"') && js.includes('"/orders/ratio"') && js.includes('"/orders/custom"') &&
+  js.includes('"/draft-orders"') && js.includes('"/slots"') && js.includes('"/editors"') && js.includes('"/slots-items"') && js.includes('"/approved-slots"') &&
   js.includes("window.top.location.href"));
+check("drawer: Channels hidden from non-main-admin (mainAdminOnly flag + isMainAdmin check)",
+  js.includes("mainAdminOnly") && js.includes("isMainAdmin") && js.includes('"/channels"'));
+check("drawer: NO Back to Dashboard button, NO Fullscreen option in the drawer/menu code",
+  !js.includes("Back to Dashboard") && !js.toLowerCase().includes("fullscreen"));
 
-// (6) Thread three-dot menu: ONLY New Group / Link Device / Read All / Settings.
-check("thread three-dot: thread-menu-btn in thread header, menu has ONLY the 4 items",
-  html.includes('id="thread-menu-btn"') && html.includes('id="thread-menu"') &&
-  html.includes('data-act="new-group"') && html.includes('data-act="link-devices"') && html.includes('data-act="read-all"') && html.includes('data-act="settings"') &&
-  (() => { const m = html.split('id="thread-menu"')[1].split("</div>")[0]; return (m.match(/data-act=/g) || []).length === 4; })());
-check("thread menu: opens/closes (toggle + tap-outside handler)", js.includes("thread-menu-btn") && js.includes("stopPropagation") && js.includes("thread-menu"));
+// (6) Top-right three-dot (thread header + topbar) opens the REAL panel
+// drawer — the old custom menu (New Group / Link Device / Read All /
+// Settings) is gone; Settings now opens from my avatar.
+check("three-dot: thread ⋮ + topbar ⋮ both open the panel drawer, no custom menu sheet",
+  html.includes('id="thread-menu-btn"') && html.includes('id="btn-menu-top"') &&
+  !html.includes('id="thread-menu"') && !js.includes('data-act=') && !js.includes('thread-menu")') &&
+  js.includes("toggleDrawer"));
+check("three-dot: no Link Device / Read All custom-menu actions remain",
+  !js.includes("Link Device") && !js.includes('act === "read-all"') && !js.includes("Coming Soon"));
+check("settings: my avatar opens Settings (replaces the old menu Settings item)",
+  js.includes('my-avatar') && js.includes("addEventListener(\"click\", openSettings)") && js.includes("openSettings"));
 
 // (7) Header: my DP + online/offline status; thread presence blue-online / last-seen with seconds.
 check("home header: my DP + online/offline status under it", html.includes('id="my-avatar"') && html.includes('id="my-presence"') && js.includes("my-presence"));
@@ -153,7 +165,7 @@ check("media preview sheet: pic/video on top, caption under it, Send under that,
 check("bottom tabs: hidden inside thread (tabs hidden on openChat), shown on home",
   js.includes('$("tabs").classList.add("hidden")') && js.includes('$("tabs").classList.remove("hidden")'));
 
-// (16) Groups: create with bio + DP; New Group in three-dot does the same.
+// (16) Groups: create with bio + DP; New Group via the Groups-filter button.
 check("groups: create via POST {type:\"group\",title,usernames,bio,dpUrl} then open thread",
   js.includes('type: "group"') && js.includes("usernames: usernames") && js.includes("bio: bio") && js.includes("dpUrl") && js.includes("createGroup") && js.includes("openGroupSheet"));
 check("groups: Groups filter offers Create Group; group edit via PATCH title/bio/dpUrl",
@@ -199,11 +211,39 @@ check("settings: visible Notifications row explains closed-app + FCM step", html
 // (22) Other features wired in app.js.
 check("calls: WebRTC STUN + ringing + missed/answered", js.includes("stun:stun.l.google.com:19302") && js.includes("/api/chat-v2/calls") && js.includes("missed") && js.includes("answered"));
 check("msg long-press: Edit / Delete for me / Delete for everyone", html.includes("Delete for me") && html.includes("Delete for everyone") && html.includes('data-msg-act="edit"'));
-check("link devices: Coming Soon modal only", js.includes("Link Device") && js.includes("Coming Soon"));
 check("filters: All/Unread/Favorites/Groups", ["All", "Unread", "Favorites", "Groups"].every((f) => html.includes(">" + f + "<")));
 check("tabs: Chats/Updates/Community/Calls", ["Chats", "Updates", "Community", "Calls"].every((t) => html.includes(">" + t + "<")));
 check("community tab is a coming-soon placeholder", html.includes("Coming soon"));
 check("header: 'A4CHAND Chat V2' + camera (no bell)", html.includes("A4CHAND Chat V2") && html.includes('id="btn-camera"'));
+
+// (23) Bug-fix round: calls signalling, last-seen on close, media upload,
+// profile save, in-app toast notifications, online shown blue.
+check("calls: signalling routes exist — offer/answer/ice/signal + incoming poll + Accept wired",
+  js.includes("/calls/incoming") && js.includes("pollIncomingCalls") &&
+  js.includes('/offer", { sdp:') && js.includes('/answer", { sdp:') && js.includes('/ice", { candidate:') &&
+  js.includes('/signal")') && js.includes("answerCall") && js.includes("showIncomingCall") &&
+  js.includes("call-accept") && js.includes("pollSignal") && js.includes("drainRemoteIce"));
+check("calls: callee answer posts answer + PATCH answered; decline PATCHes declined",
+  js.includes('{ status: "answered" }') && js.includes('{ status: "declined" }'));
+check("last-seen: pagehide/beforeunload sends keepalive POST /presence/offline",
+  js.includes("/api/chat-v2/presence/offline") && js.includes('addEventListener("pagehide"') && js.includes("keepalive: true") && js.includes("sendOffline"));
+check("last-seen: online shown BLUE (presence text + list dot)",
+  css.includes(".presence-online") && css.includes("presence-online { color: var(--blue)") && css.includes(".online-dot") && css.includes("background: var(--blue)"));
+check("media: real upload endpoint (FormData) used for picture/video/document/voice/DP — no data-URL in messages",
+  js.includes("/api/chat-v2/upload") && js.includes("apiUpload") && js.includes("new FormData()") &&
+  !js.includes("mediaUrl: pendingMedia.dataUrl") && !js.includes("fileToDataUrl"));
+check("media: voice message uploads the recorded blob and sends its URL (never empty-body/no-media)",
+  js.includes("new Blob(voiceChunks") && js.includes('mediaType: "audio", mediaUrl: up.url') && js.includes("durationSec: secs"));
+check("media: audio renders a player, document renders a download link",
+  js.includes("msg-audio") && js.includes("<audio") && js.includes("msg-doc") && js.includes("download"));
+check("profile: Settings saves via POST /api/chat-v2/profile (name/username/dpUrl), DP uploaded, avatar re-rendered",
+  js.includes('apiPost("/api/chat-v2/profile"') && js.includes("renderMyAvatar") && !js.includes("/api/auth/profile") &&
+  js.includes("Saved — shows on your panel dashboard and in chats."));
+check("notifications: in-app toast for new messages/calls while open (no bell), SW path kept",
+  html.includes('id="notify-toast"') && js.includes("showToast") && js.includes("notify-toast") && js.includes("notifySystem") &&
+  !html.includes("btn-bell") && !js.includes("btn-bell"));
+check("notifications: pending fan-out keeps refType so toasts open the right chat/call",
+  js.includes("refType: p.refType") && js.includes('refType === "chat_v2_call"'));
 
 // ---------- live serve check (static server mimicking server.mjs file serving) ----------
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };

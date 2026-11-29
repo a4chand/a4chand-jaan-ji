@@ -70613,6 +70613,7 @@ var usersTable = pgTable("users", {
   email: text("email").notNull().unique(),
   password: text("password").notNull(),
   name: text("name").notNull(),
+  avatarUrl: text("avatar_url"),
   role: text("role").notNull().default("user"),
   adminLevel: text("admin_level"),
   // null = limited admin, 'super' = super admin
@@ -71028,6 +71029,7 @@ var toPublic = (u) => ({
   id: u.id,
   email: u.email,
   name: u.name,
+  avatarUrl: u.avatarUrl ?? null,
   role: u.role,
   adminLevel: u.adminLevel,
   dailyOrderLimit: u.dailyOrderLimit,
@@ -73232,6 +73234,9 @@ var chatV2CallsTable = pgTable("chat_v2_calls", {
   calleeId: integer("callee_id"),
   kind: text("kind").notNull().default("audio"),
   status: text("status").notNull().default("missed"),
+  offerSdp: text("offer_sdp"),
+  answerSdp: text("answer_sdp"),
+  iceCandidates: jsonb("ice_candidates").notNull().default([]),
   startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
   endedAt: timestamp("ended_at", { withTimezone: true })
 });
@@ -73355,9 +73360,19 @@ async function ensureChatV2() {
           "callee_id" integer,
           "kind" text DEFAULT 'audio' NOT NULL,
           "status" text DEFAULT 'missed' NOT NULL,
+          "offer_sdp" text,
+          "answer_sdp" text,
+          "ice_candidates" jsonb DEFAULT '[]' NOT NULL,
           "started_at" timestamp with time zone DEFAULT now() NOT NULL,
           "ended_at" timestamp with time zone
         )`);
+    // Signalling columns on pre-existing chat_v2_calls tables (live + clones).
+    await db.execute(sql`ALTER TABLE "chat_v2_calls" ADD COLUMN IF NOT EXISTS "offer_sdp" text`);
+    await db.execute(sql`ALTER TABLE "chat_v2_calls" ADD COLUMN IF NOT EXISTS "answer_sdp" text`);
+    await db.execute(sql`ALTER TABLE "chat_v2_calls" ADD COLUMN IF NOT EXISTS "ice_candidates" jsonb DEFAULT '[]' NOT NULL`);
+    // Profile DP: users.avatar_url is the panel-wide DP column (dashboard +
+    // chat peers read it via toPublic / chatV2PublicUser). Additive only.
+    await db.execute(sql`ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "avatar_url" text`);
     await db.execute(sql`
         CREATE TABLE IF NOT EXISTS "chat_v2_channels" (
           "id" serial PRIMARY KEY NOT NULL,
@@ -73469,7 +73484,7 @@ async function chatV2GetFcmApp() {
 async function chatV2IsUserOnline(userId) {
   try {
     const [row] = await db.select().from(chatV2PresenceTable).where(eq(chatV2PresenceTable.userId, userId)).limit(1);
-    if (!row || !row.lastSeen) return false;
+    if (!row || !row.lastSeen || !row.isOnline) return false;
     return Date.now() - new Date(row.lastSeen).getTime() < 60000;
   } catch {
     return false;
@@ -73524,7 +73539,7 @@ function chatV2HttpError(status, message) {
 }
 function chatV2PublicUser(u) {
   if (!u) return null;
-  return { id: u.id, username: u.name, name: u.name, email: u.email, role: u.role };
+  return { id: u.id, username: u.name, name: u.name, email: u.email, role: u.role, dpUrl: u.avatarUrl || null };
 }
 async function chatV2FindUserByUsernameExact(username) {
   const q = String(username || "").trim().toLowerCase();
@@ -73599,7 +73614,10 @@ async function chatV2PresenceMap(userIds) {
   const rows = await db.select().from(chatV2PresenceTable).where(inArray(chatV2PresenceTable.userId, ids));
   for (const r of rows) {
     const lastSeenMs = r.lastSeen ? new Date(r.lastSeen).getTime() : 0;
-    map.set(r.userId, { lastSeen: r.lastSeen || null, isOnline: lastSeenMs > 0 && Date.now() - lastSeenMs < 60000 });
+    // Honor the is_online flag: /presence/offline stamps lastSeen=now AND
+    // clears the flag, so a just-disconnected user reads offline at once
+    // instead of lingering "online" for the 60s heartbeat window.
+    map.set(r.userId, { lastSeen: r.lastSeen || null, isOnline: !!r.isOnline && lastSeenMs > 0 && Date.now() - lastSeenMs < 60000 });
   }
   return map;
 }
@@ -73775,6 +73793,8 @@ function chatV2ShapeCall(row, viewerId) {
     kind: row.kind,
     status: row.status,
     ringing: row.status === "missed" && !row.endedAt && ageMs >= 0 && ageMs < 60000,
+    hasOffer: !!row.offerSdp,
+    hasAnswer: !!row.answerSdp,
     startedAt: row.startedAt,
     endedAt: row.endedAt || null
   };
@@ -74677,6 +74697,250 @@ var chatV2_default = (() => {
       res.status(500).json({ error: "Could not update call" });
     }
   });
+  // ---------- call signalling (WebRTC offer/answer/ICE over the API) ----------
+  // The old frontend POSTed /calls/:id/offer into a 404 and the callee never
+  // saw an incoming call at all — that is why calls did nothing live.
+  // Flow: caller POST /calls -> POST /calls/:id/offer; callee polls
+  // GET /calls/incoming, then GET /calls/:id/signal for the offer, POSTs
+  // /calls/:id/answer + PATCH answered; both sides exchange ICE via
+  // POST /calls/:id/ice and read it back from GET /calls/:id/signal.
+  async function chatV2LoadCall(callId, me) {
+    const [call] = await db.select().from(chatV2CallsTable).where(eq(chatV2CallsTable.id, callId));
+    if (!call) return { error: 404 };
+    const members = call.conversationId ? await chatV2ConversationMembers(call.conversationId) : [];
+    const memberIds = members.map((m) => m.userId);
+    const isParty = call.callerId === me.id || call.calleeId === me.id || memberIds.includes(me.id);
+    if (!isParty) return { error: 403 };
+    return { call, memberIds };
+  }
+  function chatV2SignalJson(call) {
+    const ageMs = Date.now() - new Date(call.startedAt).getTime();
+    return {
+      id: call.id,
+      conversationId: call.conversationId ?? null,
+      callerId: call.callerId,
+      calleeId: call.calleeId ?? null,
+      kind: call.kind,
+      status: call.status,
+      ringing: call.status === "missed" && !call.endedAt && ageMs >= 0 && ageMs < 60000,
+      offer: call.offerSdp ? { sdp: call.offerSdp, type: "offer" } : null,
+      answer: call.answerSdp ? { sdp: call.answerSdp, type: "answer" } : null,
+      ice: Array.isArray(call.iceCandidates) ? call.iceCandidates : [],
+      startedAt: call.startedAt,
+      endedAt: call.endedAt || null
+    };
+  }
+  // GET /calls/incoming — calls ringing for ME (callee, or a group member
+  // who is not the caller), younger than 60s. The callee polls this.
+  router.get("/calls/incoming", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const rows = await db.select().from(chatV2CallsTable).where(eq(chatV2CallsTable.status, "missed")).orderBy(desc(chatV2CallsTable.startedAt)).limit(20);
+      const out = [];
+      for (const c of rows) {
+        const ageMs = Date.now() - new Date(c.startedAt).getTime();
+        if (c.endedAt || ageMs < 0 || ageMs >= 60000) continue;
+        if (c.callerId === me.id) continue;
+        let mine = c.calleeId === me.id;
+        if (!mine && c.conversationId) {
+          const members = await chatV2ConversationMembers(c.conversationId);
+          mine = members.some((m) => m.userId === me.id);
+        }
+        if (!mine) continue;
+        const [caller] = await db.select().from(usersTable).where(eq(usersTable.id, c.callerId));
+        out.push({ ...chatV2ShapeCall(c, me.id), callerName: caller?.name || "" });
+      }
+      res.json(out);
+    } catch (err) {
+      logger.error({ err }, "Failed to list incoming Chat V2 calls");
+      res.status(500).json({ error: "Could not load incoming calls" });
+    }
+  });
+  // GET /calls/:id/signal — offer + answer + ICE so far (either party only).
+  router.get("/calls/:id/signal", requireAuth, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isSafeInteger(id) || id <= 0) { res.status(404).json({ error: "Call not found" }); return; }
+      const loaded = await chatV2LoadCall(id, req.user);
+      if (loaded.error) { res.status(loaded.error).json({ error: loaded.error === 404 ? "Call not found" : "Not part of this call" }); return; }
+      res.json(chatV2SignalJson(loaded.call));
+    } catch (err) {
+      logger.error({ err }, "Failed to load Chat V2 call signal");
+      res.status(500).json({ error: "Could not load call signal" });
+    }
+  });
+  // POST /calls/:id/offer — caller only.
+  router.post("/calls/:id/offer", requireAuth, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isSafeInteger(id) || id <= 0) { res.status(404).json({ error: "Call not found" }); return; }
+      const sdp = typeof req.body?.sdp === "string" ? req.body.sdp : "";
+      if (!sdp || sdp.length > 20000) { res.status(400).json({ error: "sdp is required" }); return; }
+      const loaded = await chatV2LoadCall(id, req.user);
+      if (loaded.error) { res.status(loaded.error).json({ error: loaded.error === 404 ? "Call not found" : "Not part of this call" }); return; }
+      if (loaded.call.callerId !== req.user.id) { res.status(403).json({ error: "Only the caller posts the offer" }); return; }
+      const [updated] = await db.update(chatV2CallsTable).set({ offerSdp: sdp }).where(eq(chatV2CallsTable.id, id)).returning();
+      res.json(chatV2SignalJson(updated));
+    } catch (err) {
+      logger.error({ err }, "Failed to save Chat V2 call offer");
+      res.status(500).json({ error: "Could not save call offer" });
+    }
+  });
+  // POST /calls/:id/answer — callee (DM) or any non-caller member (group).
+  router.post("/calls/:id/answer", requireAuth, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isSafeInteger(id) || id <= 0) { res.status(404).json({ error: "Call not found" }); return; }
+      const sdp = typeof req.body?.sdp === "string" ? req.body.sdp : "";
+      if (!sdp || sdp.length > 20000) { res.status(400).json({ error: "sdp is required" }); return; }
+      const loaded = await chatV2LoadCall(id, req.user);
+      if (loaded.error) { res.status(loaded.error).json({ error: loaded.error === 404 ? "Call not found" : "Not part of this call" }); return; }
+      if (loaded.call.callerId === req.user.id) { res.status(403).json({ error: "The caller cannot answer their own call" }); return; }
+      const [updated] = await db.update(chatV2CallsTable).set({ answerSdp: sdp }).where(eq(chatV2CallsTable.id, id)).returning();
+      res.json(chatV2SignalJson(updated));
+    } catch (err) {
+      logger.error({ err }, "Failed to save Chat V2 call answer");
+      res.status(500).json({ error: "Could not save call answer" });
+    }
+  });
+  // POST /calls/:id/ice — either party; candidates accumulate (cap 100).
+  router.post("/calls/:id/ice", requireAuth, async (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isSafeInteger(id) || id <= 0) { res.status(404).json({ error: "Call not found" }); return; }
+      const candidate = req.body?.candidate;
+      if (candidate === undefined || candidate === null || candidate === "") { res.status(400).json({ error: "candidate is required" }); return; }
+      if (JSON.stringify(candidate).length > 4000) { res.status(400).json({ error: "candidate is too large" }); return; }
+      const loaded = await chatV2LoadCall(id, req.user);
+      if (loaded.error) { res.status(loaded.error).json({ error: loaded.error === 404 ? "Call not found" : "Not part of this call" }); return; }
+      const list = Array.isArray(loaded.call.iceCandidates) ? loaded.call.iceCandidates.slice() : [];
+      list.push({ by: req.user.id, candidate, at: new Date().toISOString() });
+      const kept = list.slice(-100);
+      const [updated] = await db.update(chatV2CallsTable).set({ iceCandidates: kept }).where(eq(chatV2CallsTable.id, id)).returning();
+      res.json({ ok: true, iceCount: kept.length, ice: updated.iceCandidates });
+    } catch (err) {
+      logger.error({ err }, "Failed to save Chat V2 ICE candidate");
+      res.status(500).json({ error: "Could not save ICE candidate" });
+    }
+  });
+
+  // ---------- presence: record last-seen on disconnect / close ----------
+  // The frontend calls this with keepalive fetch on pagehide: lastSeen is
+  // stamped at disconnect (date + time + seconds) and isOnline flips false
+  // immediately instead of lingering until the 60s heartbeat window lapses.
+  router.post("/presence/offline", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const now = new Date();
+      const updated = await db.update(chatV2PresenceTable).set({ lastSeen: now, isOnline: false }).where(eq(chatV2PresenceTable.userId, me.id)).returning({ userId: chatV2PresenceTable.userId });
+      if (!updated.length) {
+        await db.insert(chatV2PresenceTable).values({ userId: me.id, lastSeen: now, isOnline: false }).onConflictDoNothing();
+      }
+      res.json({ ok: true, userId: me.id, lastSeen: now, isOnline: false });
+    } catch (err) {
+      logger.error({ err }, "Failed to update Chat V2 presence (offline)");
+      res.status(500).json({ error: "Could not update presence" });
+    }
+  });
+
+  // ---------- media upload (voice / picture / video / document) ----------
+  // Multipart upload (multer, memory) -> disk under uploads/chat-v2/ with a
+  // random name. The message itself only stores the returned URL, so a
+  // photo never rides inside the JSON body (the global JSON parser caps at
+  // 100kb — the old data-URL-in-message path 413'd on any real photo, and a
+  // voice message with no mediaUrl at all 400'd). Served back via
+  // GET /api/chat-v2/media/:file (Bearer auth; unguessable random names).
+  // server.mjs also serves /uploads/* statically, but the API route is the
+  // contract — it works when the API runs standalone too.
+  function chatV2MediaExt(mime, originalname) {
+    const ext = safeExt(originalname);
+    if (ext) return ext;
+    const map = { "image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif", "video/mp4": ".mp4", "video/webm": ".webm", "video/quicktime": ".mov", "audio/webm": ".webm", "audio/mpeg": ".mp3", "audio/mp4": ".m4a", "audio/ogg": ".ogg", "audio/wav": ".wav", "application/pdf": ".pdf", "text/plain": ".txt" };
+    return map[mime] || "";
+  }
+  var chatV2Upload = (0, import_multer.default)({
+    storage: import_multer.default.memoryStorage(),
+    limits: { fileSize: 15 * 1024 * 1024, files: 1 },
+    fileFilter(_req, file, cb) {
+      const mime = (file.mimetype || "").toLowerCase();
+      const ok = mime.startsWith("image/") || mime.startsWith("video/") || mime.startsWith("audio/") ||
+        ["application/pdf", "application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/vnd.ms-excel", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "text/plain"].includes(mime);
+      cb(ok ? null : new Error("Unsupported file type: " + (mime || "unknown")), ok);
+    }
+  }).single("file");
+  router.post("/upload", requireAuth, (req, res) => {
+    chatV2Upload(req, res, (err) => {
+      try {
+        if (err) { res.status(400).json({ error: err.message || "Upload failed" }); return; }
+        const file = req.file;
+        if (!file || !file.buffer || !file.buffer.length) { res.status(400).json({ error: "file is required" }); return; }
+        const mime = (file.mimetype || "application/octet-stream").toLowerCase();
+        const filename = `${Date.now()}-${randomBytes2(6).toString("hex")}${chatV2MediaExt(mime, file.originalname)}`;
+        const dir = path.join(UPLOADS_DIR, "chat-v2");
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, filename), file.buffer);
+        res.status(201).json({ url: `/api/chat-v2/media/${filename}`, filename, mimeType: mime, size: file.buffer.length });
+      } catch (e) {
+        logger.error({ err: e }, "Failed to store Chat V2 upload");
+        res.status(500).json({ error: "Could not store upload" });
+      }
+    });
+  });
+  var CHAT_V2_MEDIA_MIME = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif", ".mp4": "video/mp4", ".webm": "video/webm", ".mov": "video/quicktime", ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".wav": "audio/wav", ".pdf": "application/pdf", ".txt": "text/plain" };
+  router.get("/media/:file", requireAuth, async (req, res) => {
+    try {
+      const name = path.basename(String(req.params.file || ""));
+      if (!name || !/^[A-Za-z0-9._-]+$/.test(name)) { res.status(404).json({ error: "File not found" }); return; }
+      const p = path.join(UPLOADS_DIR, "chat-v2", name);
+      if (!fs.existsSync(p) || !fs.statSync(p).isFile()) { res.status(404).json({ error: "File not found" }); return; }
+      res.setHeader("Content-Type", CHAT_V2_MEDIA_MIME[path.extname(name).toLowerCase()] || "application/octet-stream");
+      res.setHeader("Cache-Control", "private, max-age=86400");
+      fs.createReadStream(p).pipe(res);
+    } catch (err) {
+      logger.error({ err }, "Failed to serve Chat V2 media");
+      res.status(500).json({ error: "Could not load media" });
+    }
+  });
+
+  // ---------- profile: DP / username / name, persisted server-side ----------
+  // Chat V2 has no separate username: the stored panel name IS the username
+  // (search + /me return name as username). Saving here updates users.name
+  // (+ avatar_url for the DP), so /api/auth/me — the panel home dashboard —
+  // and every chat peer view show the new values immediately. A name that
+  // another user already has exactly is rejected (exact-username search
+  // would become ambiguous). dpUrl "" clears the DP.
+  async function chatV2SaveProfile(user, body) {
+    const name = typeof body?.name === "string" ? body.name.trim().slice(0, 100) : "";
+    const username = typeof body?.username === "string" ? body.username.trim().slice(0, 100) : "";
+    const dpUrl = typeof body?.dpUrl === "string" ? body.dpUrl.trim().slice(0, 1000) : "";
+    const nextName = username || name;
+    if (!nextName && body?.dpUrl === undefined) throw chatV2HttpError(400, "Nothing to update");
+    if (nextName) {
+      const [clash] = await db.select({ id: usersTable.id }).from(usersTable).where(sql`lower(${usersTable.name}) = ${nextName.toLowerCase()}`);
+      if (clash && clash.id !== user.id) throw chatV2HttpError(409, "That username is already taken");
+    }
+    const patch = {};
+    if (nextName) patch.name = nextName;
+    if (dpUrl) patch.avatarUrl = dpUrl;
+    else if (body?.dpUrl === "") patch.avatarUrl = null;
+    const [updated] = await db.update(usersTable).set(patch).where(eq(usersTable.id, user.id)).returning();
+    if (!updated) throw chatV2HttpError(404, "User not found");
+    return { ...chatV2PublicUser(updated), dpUrl: updated.avatarUrl || null, isMainAdmin: isMainAdminUser(updated) };
+  }
+  async function chatV2ProfileRoute(req, res) {
+    try {
+      res.json(await chatV2SaveProfile(req.user, req.body || {}));
+    } catch (err) {
+      if (err?.status) { res.status(err.status).json({ error: err.message }); return; }
+      logger.error({ err }, "Failed to save Chat V2 profile");
+      res.status(500).json({ error: "Could not save profile" });
+    }
+  }
+  router.post("/profile", requireAuth, chatV2ProfileRoute);
+  // Back-compat alias: the shipped app.js posted to POST /api/auth/profile,
+  // which never existed (save silently fell back to "this device only").
+  router2.post("/profile", requireAuth, chatV2ProfileRoute);
+
   // Channels (also mounted at /api/channels). Any panel user can read;
   // only the MAIN ADMIN can post.
   router.get("/channels", requireAuth, chatV2ListChannels);

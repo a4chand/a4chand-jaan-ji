@@ -21,6 +21,13 @@
  *   GET  /api/chat-v2/status; POST /api/chat-v2/status {caption?,mediaUrl?} (caption-only)
  *   GET  /api/chat-v2/calls; POST /api/chat-v2/calls {conversationId,kind:"audio"|"video"} -> 201 {id,status,ringing}
  *   PATCH /api/chat-v2/calls/:id {status:"answered"|"declined"|"missed"}
+ *   GET  /api/chat-v2/calls/incoming -> ringing calls for me (callee)
+ *   GET  /api/chat-v2/calls/:id/signal -> {offer,answer,ice,status,ringing}
+ *   POST /api/chat-v2/calls/:id/offer {sdp} (caller); POST .../answer {sdp} (callee)
+ *   POST /api/chat-v2/calls/:id/ice {candidate}
+ *   POST /api/chat-v2/upload (multipart file) -> 201 {url}; GET /api/chat-v2/media/:file
+ *   POST /api/chat-v2/profile {name?,username?,dpUrl?} -> saved panel user (name IS username; dpUrl -> avatar_url)
+ *   POST /api/chat-v2/presence/offline -> {ok,isOnline:false,lastSeen} (pagehide, keepalive)
  *   GET  /api/chat-v2/channels; GET /api/chat-v2/channels/:id/messages; POST /api/chat-v2/channels/:id/messages {body,...} (main admin only)
  *   GET  /api/chat-v2/presence/:userId -> {userId,lastSeen,isOnline}
  *   POST /api/chat-v2/presence/heartbeat -> {ok,isOnline:true,lastSeen}
@@ -47,16 +54,19 @@
   var TOKEN_KEYS = ["a4s_token", "token"];
   var POLL_MS = 15000, HEARTBEAT_MS = 20000;
   var STUN = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }, { urls: "stun:stun1.l.google.com:19302" }] };
+  // Real panel sidebar, same items + order + routes as the panel itself
+  // (assets bundle sidebar): Dashboard, Bot Safety, Panels, Orders group
+  // (Scheduled / Multi-Panel / Auto / Ratio / Custom), Draft Orders, Slot
+  // Generator, Chat, Chat V2, Channels (main admin only), Editors & Updates,
+  // New Slots, Approved Slots, History, Help Center, Panel Home.
+  // [label, route, children?, mainAdminOnly?]
   var PANEL_MENU = [
-    ["Dashboard", "/dashboard"], ["Chat", "/chat"], ["Channels", "/channels"],
-    ["Editors & Updates", "/editors"], ["Slot Generator", "/slots"],
-    ["New Slots", "/slots-items"], ["Approved Slots", "/approved-slots"],
-    ["Draft Orders", "/draft-orders"], ["Orders", "/orders"],
-    ["Scheduled Orders", "/orders/scheduled"],
-    ["Multi-Panel Orders", "/orders/multi-panel"], ["Auto Orders", "/orders/auto"],
-    ["Ratio Orders", "/orders/ratio"], ["Custom Orders", "/orders/custom"],
-    ["Panels", "/panels"], ["Bot Safety", "/bot-safety"], ["History", "/history"],
-    ["Help Center", "/help"], ["Panel Home", "/"]
+    ["Dashboard", "/dashboard"], ["Bot Safety", "/bot-safety"], ["Panels", "/panels"],
+    ["Orders", null, [["Scheduled", "/orders/scheduled"], ["Multi-Panel", "/orders/multi-panel"], ["Auto", "/orders/auto"], ["Ratio", "/orders/ratio"], ["Custom", "/orders/custom"]]],
+    ["Draft Orders", "/draft-orders"], ["Slot Generator", "/slots"],
+    ["Chat", "/chat"], ["Chat V2", "/chat-v2"], ["Channels", "/channels", null, true],
+    ["Editors & Updates", "/editors"], ["New Slots", "/slots-items"], ["Approved Slots", "/approved-slots"],
+    ["History", "/history"], ["Help Center", "/help"], ["Panel Home", "/"]
   ];
 
   function $(id) { return document.getElementById(id); }
@@ -114,6 +124,22 @@
   function apiPost(path, body) { return api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) }); }
   function apiPatch(path, body) { return api(path, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) }); }
   function apiDelete(path) { return api(path, { method: "DELETE" }); }
+  // Multipart upload: POST /api/chat-v2/upload (FormData {file}) -> {url,...}.
+  // Files never ride inside the JSON message body (100kb JSON cap + voice
+  // messages with no mediaUrl at all used to 400). Returns null on failure.
+  function apiUpload(file) {
+    var token = getToken();
+    if (!token) return Promise.resolve(null);
+    var fd = new FormData();
+    fd.append("file", file);
+    return fetch("/api/chat-v2/upload", { method: "POST", credentials: "same-origin", headers: { Authorization: "Bearer " + token }, body: fd })
+      .then(function (r) {
+        if (r.status === 401) { showGate(); return null; }
+        return r.json().catch(function () { return null; });
+      })
+      .then(function (j) { return (j && j.url) ? j : null; })
+      .catch(function () { apiDown = true; setOfflineNote(); return null; });
+  }
   function setOfflineNote() { var n = $("backend-note"); if (n) n.classList.toggle("hidden", !apiDown); var d = $("net-dot"); if (d) d.classList.toggle("offline", !navigator.onLine || apiDown); }
   function showGate() { var g = $("login-gate"); if (g) g.classList.remove("hidden"); var m = $("main"); if (m) m.classList.add("hidden"); }
 
@@ -141,7 +167,23 @@
   }
   function buildPanelMenu() {
     var list = $("panel-menu-list"); list.innerHTML = "";
+    var isMainAdmin = (me && me.isMainAdmin) || (me && me.email && me.email.toLowerCase() === ADMIN_EMAIL);
     PANEL_MENU.forEach(function (item) {
+      if (item[3] && !isMainAdmin) return; // Channels: main admin only, like the panel
+      if (item[2]) {
+        var g = document.createElement("div");
+        g.className = "drawer-group";
+        g.innerHTML = '<span class="drawer-group-label">' + esc(item[0]) + "</span>";
+        item[2].forEach(function (sub) {
+          var sb = document.createElement("button");
+          sb.className = "menu-item drawer-item drawer-sub"; sb.type = "button";
+          sb.innerHTML = esc(sub[0]) + '<span class="sub">Open ' + esc(sub[1]) + ' in the panel</span>';
+          sb.addEventListener("click", function () { closeDrawer(); goPanel(sub[1]); });
+          g.appendChild(sb);
+        });
+        list.appendChild(g);
+        return;
+      }
       var b = document.createElement("button");
       b.className = "menu-item drawer-item"; b.type = "button";
       b.innerHTML = esc(item[0]) + '<span class="sub">Open ' + esc(item[1]) + ' in the panel</span>';
@@ -322,7 +364,8 @@
     if (m.deletedForAll || m.body === null) inner = '<span class="view-once">This message was deleted</span>';
     else if (mt === "image" || mt === "photo") inner = (m.mediaUrl ? '<img class="msg-media" src="' + esc(m.mediaUrl) + '" alt="" />' : "🖼️ Photo") + (m.body ? "<br />" + esc(m.body) : "") + (m.viewOnce ? ' <span class="view-once">(view once)</span>' : "");
     else if (mt === "video") inner = (m.mediaUrl ? '<video class="msg-media" src="' + esc(m.mediaUrl) + '" controls></video>' : "🎥 Video") + (m.body ? "<br />" + esc(m.body) : "") + (m.viewOnce ? ' <span class="view-once">(view once)</span>' : "");
-    else if (mt === "audio" || mt === "voice") inner = "🎙️ Voice message" + (m.durationSec ? " (" + m.durationSec + "s)" : "");
+    else if (mt === "audio" || mt === "voice") inner = (m.mediaUrl ? '<audio class="msg-media msg-audio" src="' + esc(m.mediaUrl) + '" controls></audio>' : "🎙️ Voice message") + (m.durationSec ? " (" + m.durationSec + "s)" : "");
+    else if (mt === "document") inner = (m.mediaUrl ? '<a class="msg-doc" href="' + esc(m.mediaUrl) + '" download>📄 ' + esc(m.body || "Document") + "</a>" : "📄 " + esc(m.body || "Document"));
     else inner = esc(m.body || "");
     if (!mine && m.senderName && isGroupConv(c)) inner = '<span class="msg-sender">' + esc(m.senderName) + "</span><br />" + inner;
     d.innerHTML = inner + (m.edited ? ' <span class="edited">(edited)</span>' : "") +
@@ -457,9 +500,10 @@
       if (j) { state.notifs = j.notifications || []; checkNewNotifs(state.notifs); }
     });
     api("/api/notifications/pending").then(function (j) {
-      if (j && Array.isArray(j.pending)) { checkNewNotifs(j.pending.map(function (p) { return { id: "p" + (p.id || p.refId || uid()), title: p.title || "New message", body: p.body || "", actorName: p.actorName || "", createdAt: p.createdAt || Date.now(), section: p.section || "chat-v2", refId: p.refId || null }; })); }
+      if (j && Array.isArray(j.pending)) { checkNewNotifs(j.pending.map(function (p) { return { id: "p" + (p.id || p.refId || uid()), title: p.title || "New message", body: p.body || "", actorName: p.actorName || "", createdAt: p.createdAt || Date.now(), section: p.section || "chat-v2", refType: p.refType || "", refId: p.refId || null }; })); }
     });
     refreshConversations();
+    pollIncomingCalls();
     if (state.openConv) fetchThread(state.openConv);
     setOfflineNote();
     var mp = $("my-presence"); if (mp) { mp.textContent = navigator.onLine ? "online" : "offline"; mp.classList.toggle("presence-online", navigator.onLine); }
@@ -470,7 +514,19 @@
       if (j && j.lastSeen) { /* server confirms online */ }
     });
   }
-  // New items -> SYSTEM notification via the service worker (phone bar, never an in-app bell).
+  // Last seen on disconnect/close: keepalive fetch on pagehide stamps
+  // lastSeen at the moment the app closes and flips isOnline off at once
+  // (instead of lingering "online" until the 60s heartbeat window lapses).
+  // sendBeacon cannot carry the Bearer header, so keepalive fetch is used.
+  function sendOffline() {
+    var token = getToken();
+    if (!token) return;
+    try {
+      fetch("/api/chat-v2/presence/offline", { method: "POST", keepalive: true, headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" }, body: "{}" }).catch(function () {});
+    } catch (e) {}
+  }
+  // New items -> SYSTEM notification via the service worker when the app is
+  // backgrounded (phone bar), IN-APP toast when it is open. No bell anywhere.
   function checkNewNotifs(items) {
     var fresh = [];
     items.forEach(function (n) {
@@ -478,7 +534,29 @@
       if (!seenNotifIds[key]) { seenNotifIds[key] = true; if (!n.isRead) fresh.push(n); }
     });
     if (!fresh.length) return;
-    if (document.hidden) fresh.forEach(function (n) { notifySystem(n); });
+    fresh.forEach(function (n) {
+      // A message in the thread I am already looking at needs no toast.
+      if (!document.hidden && n.refType === "chat_v2_conversation" && state.openConv && String(n.refId) === String(state.openConv.id)) return;
+      if (document.hidden) notifySystem(n);
+      else showToast(n);
+    });
+  }
+  var toastTimer = null;
+  function showToast(n) {
+    var t = $("notify-toast"); if (!t) return;
+    var title = n.actorName ? n.actorName : (n.title || "A4CHAND Chat V2");
+    t.innerHTML = "<strong>" + esc(title) + "</strong><span>" + esc(n.body || n.title || "New message") + "</span>";
+    t.classList.remove("hidden");
+    t.onclick = function () {
+      t.classList.add("hidden");
+      if (n.refType === "chat_v2_call") { switchTab("calls"); fetchCalls(); return; }
+      if (n.refType === "chat_v2_conversation" && n.refId) {
+        var c = state.conversations.find(function (x) { return String(x.id) === String(n.refId); });
+        if (c) openChat(c);
+      }
+    };
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.classList.add("hidden"); }, 5000);
   }
   function notifySystem(n) {
     var payload = { type: "notify", title: n.actorName ? n.actorName : (n.title || "A4CHAND Chat V2"), body: n.body || n.title || "New message", tag: "a4cv2-" + String(n.id), conversationId: n.refId || n.conversationId || null, notificationId: n.id, url: "./index.html" };
@@ -492,8 +570,13 @@
     } catch (e) {}
   }
 
-  // ---------- calls (WebRTC, public STUN; invite via conversationId) ----------
-  var pc = null, localStream = null, activeCall = null, callTimer = null;
+  // ---------- calls (WebRTC, public STUN; signalling via the API) ----------
+  // Signalling is poll-based (no WebSocket in this app): offer/answer/ICE
+  // ride POST /calls/:id/offer|answer|ice and GET /calls/:id/signal, and
+  // the callee polls GET /calls/incoming. The old build POSTed the offer
+  // to a route that did not exist and never polled for incoming calls.
+  var pc = null, localStream = null, activeCall = null, callTimer = null, signalTimer = null;
+  var appliedIce = 0, remoteDescSet = false, incomingShownId = null;
   function renderCalls() {
     var list = $("call-list"); list.innerHTML = "";
     var calls = state.calls;
@@ -516,6 +599,115 @@
       if (j) { state.calls = Array.isArray(j) ? j : (j.calls || []); if (state.tab === "calls") renderCalls(); }
     });
   }
+  function makeCallPc(kind) {
+    var peer = new RTCPeerConnection(STUN);
+    peer.onicecandidate = function (ev) {
+      if (ev.candidate && activeCall && activeCall.id) {
+        apiPost("/api/chat-v2/calls/" + encodeURIComponent(activeCall.id) + "/ice", { candidate: ev.candidate });
+      }
+    };
+    peer.ontrack = function (ev) { var rv = $("call-remote-video"); rv.srcObject = ev.streams[0]; rv.classList.remove("hidden"); };
+    return peer;
+  }
+  function drainRemoteIce(sig) {
+    if (!pc || !sig || !Array.isArray(sig.ice)) return;
+    for (var i = appliedIce; i < sig.ice.length; i++) {
+      var item = sig.ice[i];
+      if (item && item.by !== (me && me.id) && item.candidate) {
+        try { pc.addIceCandidate(new RTCIceCandidate(item.candidate)); } catch (e) {}
+      }
+    }
+    appliedIce = sig.ice.length;
+  }
+  // Poll GET /calls/:id/signal while a call is live: caller picks up the
+  // callee's answer + ICE, callee picks up the caller's ICE; either side
+  // sees a decline and hangs up.
+  function pollSignal() {
+    if (!activeCall || !activeCall.id) return;
+    api("/api/chat-v2/calls/" + encodeURIComponent(activeCall.id) + "/signal").then(function (sig) {
+      if (!sig || !activeCall) return;
+      if (sig.status === "declined" || sig.status === "missed") { endCall(true); return; }
+      if (activeCall.role === "caller" && sig.answer && !remoteDescSet && pc) {
+        remoteDescSet = true;
+        try { var p = pc.setRemoteDescription(new RTCSessionDescription(sig.answer)); if (p && p.catch) p.catch(function () {}); } catch (e) {}
+      }
+      if (sig.status === "answered" && activeCall.role === "caller") {
+        activeCall.answered = true;
+        $("call-state").textContent = "Connected";
+      }
+      drainRemoteIce(sig);
+    });
+  }
+  var incomingCall = null;
+  function pollIncomingCalls() {
+    if (!me || activeCall) return;
+    api("/api/chat-v2/calls/incoming").then(function (j) {
+      if (!j || activeCall) return;
+      var list = Array.isArray(j) ? j : [];
+      var ringing = list.filter(function (c) { return c.ringing; })[0];
+      if (ringing) showIncomingCall(ringing);
+      else if (incomingCall) {
+        // Ring expired / was answered elsewhere: clear the ringing overlay.
+        incomingCall = null; incomingShownId = null;
+        $("call-overlay").classList.add("hidden");
+      }
+    });
+  }
+  function showIncomingCall(call) {
+    if (activeCall || incomingShownId === String(call.id)) return;
+    incomingCall = call;
+    incomingShownId = String(call.id);
+    var peerName = call.callerName || "Incoming call";
+    var overlay = $("call-overlay"); overlay.classList.remove("hidden");
+    $("call-avatar").textContent = initials(peerName);
+    $("call-name").textContent = peerName;
+    $("call-state").textContent = call.kind === "video" ? "Incoming video call…" : "Incoming voice call…";
+    $("call-accept").classList.remove("hidden"); $("call-decline").classList.remove("hidden"); $("call-end").classList.add("hidden");
+    $("call-remote-video").classList.add("hidden"); $("call-local-video").classList.add("hidden");
+  }
+  function answerCall(call) {
+    var kind = call.kind || "audio";
+    var peerName = call.callerName || "Incoming call";
+    incomingCall = null; incomingShownId = null;
+    var overlay = $("call-overlay"); overlay.classList.remove("hidden");
+    $("call-avatar").textContent = initials(peerName);
+    $("call-name").textContent = peerName;
+    $("call-state").textContent = "Connecting…";
+    $("call-accept").classList.add("hidden"); $("call-decline").classList.add("hidden"); $("call-end").classList.remove("hidden");
+    var conv = null;
+    state.conversations.forEach(function (c) { if (String(c.id) === String(call.conversationId)) conv = c; });
+    activeCall = { conv: conv || { id: call.conversationId }, kind: kind, started: Date.now(), id: call.id, answered: true, role: "callee" };
+    appliedIce = 0; remoteDescSet = false;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.RTCPeerConnection) {
+      showModal("Call", "<p>Calling is not supported in this browser.</p>", "OK");
+      endCall(true); return;
+    }
+    navigator.mediaDevices.getUserMedia({ audio: true, video: kind === "video" }).then(function (stream) {
+      if (!activeCall || activeCall.id !== call.id) { stream.getTracks().forEach(function (t) { t.stop(); }); return; }
+      localStream = stream;
+      if (kind === "video") { var lv = $("call-local-video"); lv.srcObject = stream; lv.classList.remove("hidden"); }
+      pc = makeCallPc(kind);
+      stream.getTracks().forEach(function (t) { pc.addTrack(t, stream); });
+      return api("/api/chat-v2/calls/" + encodeURIComponent(call.id) + "/signal").then(function (sig) {
+        if (!sig || !sig.offer || !activeCall) throw new Error("no offer");
+        return pc.setRemoteDescription(new RTCSessionDescription(sig.offer)).then(function () {
+          return pc.createAnswer().then(function (answer) {
+            return pc.setLocalDescription(answer).then(function () { return answer; });
+          });
+        });
+      }).then(function (answer) {
+        if (!activeCall) return;
+        remoteDescSet = true;
+        apiPost("/api/chat-v2/calls/" + encodeURIComponent(call.id) + "/answer", { sdp: answer.sdp, type: answer.type });
+        apiPatch("/api/chat-v2/calls/" + encodeURIComponent(call.id), { status: "answered" });
+        $("call-state").textContent = "Connected";
+        if (signalTimer) clearInterval(signalTimer);
+        signalTimer = setInterval(pollSignal, 2000);
+      });
+    }).catch(function () {
+      if (activeCall && activeCall.id === call.id) { showModal("Call", "<p>Microphone/camera permission was denied.</p>", "OK"); endCall(true); }
+    });
+  }
   function startCall(conv, kind) {
     if (!conv) { showModal("New call", '<p class="hint">Open a chat first, then call from it.</p>', "OK"); return; }
     var peerName = displayName(conv);
@@ -526,50 +718,44 @@
     $("call-accept").classList.add("hidden"); $("call-decline").classList.add("hidden"); $("call-end").classList.remove("hidden");
     $("call-remote-video").classList.add("hidden"); $("call-local-video").classList.add("hidden");
     var started = Date.now();
-    activeCall = { conv: conv, kind: kind, started: started, id: null, answered: false };
+    activeCall = { conv: conv, kind: kind, started: started, id: null, answered: false, role: "caller" };
+    appliedIce = 0; remoteDescSet = false;
     // Invite via the backend with conversationId (not peer name).
     var invite = apiPost("/api/chat-v2/calls", { conversationId: conv.id, kind: kind }).then(function (j) { return j && (j.id || j.callId); });
-    var media = (navigator.mediaDevices && navigator.mediaDevices.getUserMedia ?
+    var media = (navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.RTCPeerConnection ?
       navigator.mediaDevices.getUserMedia({ audio: true, video: kind === "video" }) : Promise.reject(new Error("no media")))
       .then(function (stream) {
         localStream = stream;
         if (kind === "video") { var lv = $("call-local-video"); lv.srcObject = stream; lv.classList.remove("hidden"); }
-        pc = new RTCPeerConnection(STUN);
+        pc = makeCallPc(kind);
         stream.getTracks().forEach(function (t) { pc.addTrack(t, stream); });
-        pc.ontrack = function (ev) { var rv = $("call-remote-video"); rv.srcObject = ev.streams[0]; rv.classList.remove("hidden"); };
         return pc.createOffer().then(function (offer) { return pc.setLocalDescription(offer).then(function () { return offer; }); });
       }).catch(function () { return null; });
     Promise.all([invite, media]).then(function (res) {
       if (!activeCall) return;
       activeCall.id = res[0] || null;
       if (res[1] && activeCall.id) apiPost("/api/chat-v2/calls/" + encodeURIComponent(activeCall.id) + "/offer", { sdp: res[1].sdp, type: res[1].type });
+      if (!activeCall.id) { showModal("Call", "<p>Could not start the call — the server did not answer.</p>", "OK"); endCall(true); return; }
+      if (signalTimer) clearInterval(signalTimer);
+      signalTimer = setInterval(pollSignal, 2000);
       var tries = 0;
       callTimer = setInterval(function () {
         if (!activeCall) { clearInterval(callTimer); return; }
         tries++;
-        if (tries > 15) { clearInterval(callTimer); endCall(true); return; }
-        if (!activeCall.id) return;
-        api("/api/chat-v2/calls").then(function (j) {
-          if (!j || !activeCall) return;
-          var list = Array.isArray(j) ? j : (j.calls || []);
-          var cur = list.find(function (x) { return String(x.id) === String(activeCall.id); });
-          if (!cur) return;
-          if (cur.status === "answered") {
-            activeCall.answered = true; clearInterval(callTimer);
-            $("call-state").textContent = "Connected";
-          } else if (cur.status === "declined" || cur.status === "missed") { clearInterval(callTimer); endCall(true); }
-        });
+        if (tries > 30) { clearInterval(callTimer); endCall(true); return; } // ~60s ring timeout
       }, 2000);
     });
   }
   function endCall(missed) {
     if (callTimer) clearInterval(callTimer); callTimer = null;
+    if (signalTimer) clearInterval(signalTimer); signalTimer = null;
     if (pc) { try { pc.close(); } catch (e) {} pc = null; }
     if (localStream) { localStream.getTracks().forEach(function (t) { t.stop(); }); localStream = null; }
     if (activeCall) {
       if (activeCall.id) apiPatch("/api/chat-v2/calls/" + encodeURIComponent(activeCall.id), { status: activeCall.answered ? "answered" : (missed ? "missed" : "declined") });
       activeCall = null;
     }
+    incomingCall = null; incomingShownId = null;
     $("call-overlay").classList.add("hidden");
     fetchCalls();
   }
@@ -666,7 +852,11 @@
         r.onload = function () { openMediaPreview(f, isVideo ? "video" : "image", r.result); };
         r.readAsDataURL(f);
       } else {
-        sendMessage(c, { body: f.name, mediaType: isAudio ? "audio" : "document" });
+        // Document / audio: upload the real file first, then send the URL.
+        apiUpload(f).then(function (up) {
+          if (!up) { showModal("Attach", "<p>Upload failed — check your connection and try again.</p>", "OK"); return; }
+          sendMessage(c, { body: f.name, mediaType: isAudio ? "audio" : "document", mediaUrl: up.url });
+        });
       }
       fi.value = "";
     };
@@ -688,15 +878,21 @@
     var trim = Number($("opt-trim").value || 0);
     var quality = ($("preview-quality").value === "hd" && $("preview-hd").checked) ? "HD" : "lower pixels";
     var caption = $("media-caption").value.trim();
-    sendMessage(c, {
-      body: caption || pendingMedia.file.name,
-      mediaType: pendingMedia.kind,
-      mediaUrl: pendingMedia.dataUrl,
-      viewOnce: $("preview-view-once").checked,
-      durationSec: trim || undefined
-    });
+    var file = pendingMedia.file, kind = pendingMedia.kind;
+    var viewOnce = $("preview-view-once").checked;
     pendingMedia = null;
     hideSheets();
+    // Upload the real file first — the message stores only the returned URL.
+    apiUpload(file).then(function (up) {
+      if (!up) { showModal("Send media", "<p>Upload failed — check your connection and try again.</p>", "OK"); return; }
+      sendMessage(c, {
+        body: caption || file.name,
+        mediaType: kind,
+        mediaUrl: up.url,
+        viewOnce: viewOnce,
+        durationSec: trim || undefined
+      });
+    });
   }
   function toggleVoice() {
     var c = state.openConv;
@@ -711,8 +907,17 @@
         stream.getTracks().forEach(function (t) { t.stop(); });
         $("btn-voice").classList.remove("recording");
         var secs = Math.max(1, Math.round((Date.now() - voiceStart) / 1000));
-        sendMessage(c, { body: "", mediaType: "audio", durationSec: secs });
+        var mime = (mediaRecorder && mediaRecorder.mimeType) || "audio/webm";
         mediaRecorder = null;
+        // Voice messages MUST carry the uploaded audio URL: an empty body
+        // with no mediaUrl is rejected by the server (400) — that is why
+        // voice messages never arrived before.
+        var blob = new Blob(voiceChunks, { type: mime });
+        var file = new File([blob], "voice-" + Date.now() + ".webm", { type: blob.type });
+        apiUpload(file).then(function (up) {
+          if (!up) { showModal("Voice message", "<p>Upload failed — the voice message was not sent.</p>", "OK"); return; }
+          sendMessage(c, { body: "", mediaType: "audio", mediaUrl: up.url, durationSec: secs });
+        });
       };
       mediaRecorder.start();
       $("btn-voice").classList.add("recording");
@@ -726,9 +931,6 @@
     $("group-name").value = ""; $("group-users").value = ""; $("group-bio").value = "";
     $("group-dp").value = ""; $("group-note").textContent = "";
     showSheet($("group-sheet"));
-  }
-  function fileToDataUrl(file) {
-    return new Promise(function (res) { var r = new FileReader(); r.onload = function () { res(r.result); }; r.readAsDataURL(file); });
   }
   function createGroup() {
     var title = $("group-name").value.trim();
@@ -746,7 +948,7 @@
         openChat(conv);
       });
     };
-    if (dpFile) fileToDataUrl(dpFile).then(done); else done(null);
+    if (dpFile) apiUpload(dpFile).then(function (up) { done(up ? up.url : null); }); else done(null);
   }
 
   // ---------- favorites picker ----------
@@ -797,7 +999,7 @@
         if (dpUrl) body.dpUrl = dpUrl;
         apiPatch("/api/chat-v2/conversations/" + encodeURIComponent(c.id), body).then(function () { hideSheets(); refreshConversations(); if (state.openConv) { state.openConv.title = title || state.openConv.title; state.openConv.bio = bio; $("thread-name").textContent = displayName(state.openConv); } });
       };
-      if (dpFile) fileToDataUrl(dpFile).then(done); else done(null);
+      if (dpFile) apiUpload(dpFile).then(function (up) { done(up ? up.url : null); }); else done(null);
       return;
     }
     var pid = convPeerId(c); if (!pid) return;
@@ -830,12 +1032,31 @@
     showSheet($("settings-sheet"));
   }
   function saveSettings() {
-    var data = { name: $("set-name").value.trim(), username: $("set-username").value.trim(), banner: $("set-banner").value.trim() };
+    var name = $("set-name").value.trim();
+    var username = $("set-username").value.trim();
     var dpFile = $("set-dp").files && $("set-dp").files[0];
-    if (dpFile) { var r = new FileReader(); r.onload = function () { try { localStorage.setItem(outboxKey() + ":dp", r.result); } catch (e) {} }; r.readAsDataURL(dpFile); }
-    apiPost("/api/auth/profile", data).then(function (j) {
-      $("settings-note").textContent = j ? "Saved to your panel profile." : "Saved on this device only — no panel profile endpoint answered.";
-    });
+    $("settings-note").textContent = "Saving…";
+    var done = function (dpUrl) {
+      var data = { name: name, username: username };
+      if (dpUrl) data.dpUrl = dpUrl;
+      // POST /api/chat-v2/profile persists name (= username) + DP server-side
+      // on the panel user, so the home dashboard and every chat show them.
+      apiPost("/api/chat-v2/profile", data).then(function (j) {
+        if (j) {
+          me = Object.assign({}, me, j);
+          renderMyAvatar();
+          $("settings-note").textContent = "Saved — shows on your panel dashboard and in chats.";
+        } else {
+          $("settings-note").textContent = "Could not save — the server did not answer. Nothing was changed.";
+        }
+      });
+    };
+    if (dpFile) apiUpload(dpFile).then(function (up) { done(up ? up.url : null); }); else done(null);
+  }
+  function renderMyAvatar() {
+    var el = $("my-avatar"); if (!el) return;
+    var dp = me && me.dpUrl;
+    el.innerHTML = dp ? '<img src="' + esc(dp) + '" alt="" />' : esc(initials(me && (me.name || me.username)));
   }
 
   // ---------- service worker: SYSTEM notifications when backgrounded/closed-tab ----------
@@ -876,31 +1097,14 @@
     $("drawer-overlay").addEventListener("click", closeDrawer);
     // Header
     $("btn-camera").addEventListener("click", function () { switchTab("calls"); showModal("New call", "<p>Search an exact username or email first, then call from their chat.</p>", "OK"); });
-    // Thread three-dot menu: ONLY New Group / Link Device / Read All / Settings.
-    $("thread-menu-btn").addEventListener("click", function (ev) {
-      ev.stopPropagation();
-      if ($("thread-menu").classList.contains("hidden")) showSheet($("thread-menu"));
-      else hideSheets();
-    });
-    document.addEventListener("click", function (ev) {
-      var m = $("thread-menu");
-      if (m && !m.classList.contains("hidden") && !m.contains(ev.target) && ev.target.id !== "thread-menu-btn") hideSheets();
-    });
-    document.querySelectorAll("#thread-menu [data-act]").forEach(function (b) {
-      b.addEventListener("click", function () {
-        var act = b.dataset.act;
-        hideSheets();
-        if (act === "new-group") openGroupSheet();
-        else if (act === "link-devices") showModal("Link Device", "<p>Coming Soon — device linking is not available yet.</p>", "OK");
-        else if (act === "read-all") {
-          apiPost("/api/notifications/read-all", {}).then(function () {
-            state.conversations.forEach(function (c) { apiPost("/api/chat-v2/conversations/" + encodeURIComponent(c.id) + "/read", {}); });
-            refreshConversations();
-          });
-        }
-        else if (act === "settings") openSettings();
-      });
-    });
+    // Top-right three-dot (thread header) AND the topbar ⋮ open the REAL
+    // panel sidebar drawer — no custom menu, no back button, no
+    // full-screen toggle. The drawer closes with its X, the overlay, or
+    // the same button again. Settings lives on my avatar (top bar).
+    $("thread-menu-btn").addEventListener("click", function (ev) { ev.stopPropagation(); toggleDrawer(); });
+    var menuTop = $("btn-menu-top");
+    if (menuTop) menuTop.addEventListener("click", function (ev) { ev.stopPropagation(); toggleDrawer(); });
+    $("my-avatar").addEventListener("click", openSettings);
     // Contact search (username OR email)
     $("contact-search-btn").addEventListener("click", searchUser);
     $("contact-search-input").addEventListener("keydown", function (e) { if (e.key === "Enter") searchUser(); });
@@ -923,7 +1127,19 @@
     $("thread-voice-call").addEventListener("click", function () { if (state.openConv) startCall(state.openConv, "audio"); });
     $("thread-video-call").addEventListener("click", function () { if (state.openConv) startCall(state.openConv, "video"); });
     $("call-end").addEventListener("click", function () { endCall(false); });
-    $("call-decline").addEventListener("click", function () { endCall(true); });
+    $("call-accept").addEventListener("click", function () { if (incomingCall) answerCall(incomingCall); });
+    $("call-decline").addEventListener("click", function () {
+      // Ringing incoming call (not yet answered): decline it, don't endCall.
+      if (incomingCall && !activeCall) {
+        var id = incomingCall.id;
+        apiPatch("/api/chat-v2/calls/" + encodeURIComponent(id), { status: "declined" });
+        incomingCall = null; incomingShownId = null;
+        $("call-overlay").classList.add("hidden");
+        fetchCalls();
+        return;
+      }
+      endCall(true);
+    });
     // Groups / favorites / rename
     $("group-create-confirm").addEventListener("click", createGroup);
     $("rename-save").addEventListener("click", saveRename);
@@ -945,6 +1161,9 @@
     // Network changes: net-off queue flushes automatically on net-on.
     window.addEventListener("online", function () { apiDown = false; setOfflineNote(); flushOutbox(); pollAll(); });
     window.addEventListener("offline", function () { setOfflineNote(); });
+    // Disconnect / close: stamp last-seen now (keepalive survives pagehide).
+    window.addEventListener("pagehide", sendOffline);
+    window.addEventListener("beforeunload", sendOffline);
     document.addEventListener("visibilitychange", function () { if (!document.hidden) { flushOutbox(); pollAll(); } });
     // Deep link: panel Channels entry opens /chat-v2/index.html?view=channels
     var params = new URLSearchParams(window.location.search || "");
@@ -961,7 +1180,8 @@
         me.username = me.username || (me.email ? me.email.split("@")[0] : "");
         outbox = loadOutbox(); // per-user key; wipes the previous account's outbox
         $("main").classList.remove("hidden");
-        $("my-avatar").textContent = initials(me.name || me.username);
+        buildPanelMenu(); // re-build now that me is known (Channels: main admin only)
+        renderMyAvatar();
         $("my-presence").textContent = navigator.onLine ? "online" : "offline";
         $("my-presence").classList.toggle("presence-online", navigator.onLine);
         renderChats(); renderCalls(); renderUpdates();
