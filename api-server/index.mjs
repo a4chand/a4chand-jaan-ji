@@ -70879,6 +70879,20 @@ var insertApprovedSlotsItemSchema = createInsertSchema(approvedSlotsItemsTable).
   updatedAt: true
 });
 
+// ../../lib/db/src/schema/draft-orders.ts
+// Draft Orders: a saved Multi-Panel order form, exactly as filled (the
+// whole form state is stored as one JSON payload, same shape as the
+// Multi-Panel "SAVE" local copy). Drafts belong to the user who saved
+// them; admins see all drafts. No seed rows.
+var draftOrdersTable = pgTable("draft_orders", {
+  id: serial("id").primaryKey(),
+  userId: integer("user_id").notNull(),
+  campaignName: text("campaign_name").notNull(),
+  payload: text("payload").notNull().default("{}"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow()
+});
+
 // ../../lib/db/src/index.ts
 var { Pool: Pool3 } = esm_default;
 if (!process.env.DATABASE_URL) {
@@ -72759,6 +72773,147 @@ async function ensureApprovedSlotsItems() {
   }
 }
 
+// src/routes/draft-orders.ts
+// Draft Orders: save a whole Multi-Panel order form as a draft, list it,
+// reopen it (GET one returns the full payload), update it, delete it.
+// Any logged-in user can save drafts; a user sees only their own drafts,
+// an admin sees all of them. Deleting happens automatically on the client
+// after a draft is placed/executed from the reopened form.
+var draftOrders_default = (() => {
+  var router = (0, import_express8.Router)();
+  function toPublicDraft(row) {
+    var payload = {};
+    try {
+      payload = JSON.parse(row.payload || "{}");
+    } catch {
+      payload = {};
+    }
+    return {
+      id: row.id,
+      userId: row.userId,
+      campaignName: row.campaignName,
+      payload,
+      videoUrl: typeof payload.videoUrl === "string" ? payload.videoUrl : "",
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt
+    };
+  }
+  function canAccess(user, row) {
+    return user.role === "admin" || row.userId === user.id;
+  }
+  router.get("/", requireAuth, async (req, res) => {
+    try {
+      var user = req.user;
+      var rows = user.role === "admin" ? await db.select().from(draftOrdersTable).orderBy(desc(draftOrdersTable.createdAt)) : await db.select().from(draftOrdersTable).where(eq(draftOrdersTable.userId, user.id)).orderBy(desc(draftOrdersTable.createdAt));
+      res.json(rows.map(toPublicDraft));
+    } catch (err) {
+      logger.error({ err }, "Failed to list draft orders");
+      res.status(500).json({ error: "Could not load draft orders" });
+    }
+  });
+  router.post("/", requireAuth, async (req, res) => {
+    try {
+      var user = req.user;
+      var campaignName = typeof req.body?.campaignName === "string" ? req.body.campaignName.trim() : "";
+      var payload = req.body?.payload;
+      if (!payload || typeof payload !== "object") {
+        res.status(400).json({ error: "Order data is required" });
+        return;
+      }
+      var [row] = await db.insert(draftOrdersTable).values({
+        userId: user.id,
+        campaignName: campaignName || `MULTI-${Date.now()}`,
+        payload: JSON.stringify(payload)
+      }).returning();
+      res.status(201).json(toPublicDraft(row));
+    } catch (err) {
+      logger.error({ err }, "Failed to create draft order");
+      res.status(500).json({ error: "Could not save draft order" });
+    }
+  });
+  router.get("/:id", requireAuth, async (req, res) => {
+    try {
+      var user = req.user;
+      var id = Number(req.params.id);
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        res.status(400).json({ error: "Invalid draft id" });
+        return;
+      }
+      var [row] = await db.select().from(draftOrdersTable).where(eq(draftOrdersTable.id, id));
+      if (!row || !canAccess(user, row)) {
+        res.status(404).json({ error: "Draft order not found" });
+        return;
+      }
+      res.json(toPublicDraft(row));
+    } catch (err) {
+      logger.error({ err }, "Failed to load draft order");
+      res.status(500).json({ error: "Could not load draft order" });
+    }
+  });
+  router.patch("/:id", requireAuth, async (req, res) => {
+    try {
+      var user = req.user;
+      var id = Number(req.params.id);
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        res.status(400).json({ error: "Invalid draft id" });
+        return;
+      }
+      var [existing] = await db.select().from(draftOrdersTable).where(eq(draftOrdersTable.id, id));
+      if (!existing || !canAccess(user, existing)) {
+        res.status(404).json({ error: "Draft order not found" });
+        return;
+      }
+      var campaignName = typeof req.body?.campaignName === "string" ? req.body.campaignName.trim() : "";
+      var payload = req.body?.payload;
+      var [row] = await db.update(draftOrdersTable).set({
+        campaignName: campaignName || existing.campaignName,
+        payload: payload && typeof payload === "object" ? JSON.stringify(payload) : existing.payload,
+        updatedAt: new Date()
+      }).where(eq(draftOrdersTable.id, id)).returning();
+      res.json(toPublicDraft(row));
+    } catch (err) {
+      logger.error({ err }, "Failed to update draft order");
+      res.status(500).json({ error: "Could not update draft order" });
+    }
+  });
+  router.delete("/:id", requireAuth, async (req, res) => {
+    try {
+      var user = req.user;
+      var id = Number(req.params.id);
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        res.status(400).json({ error: "Invalid draft id" });
+        return;
+      }
+      var [existing] = await db.select().from(draftOrdersTable).where(eq(draftOrdersTable.id, id));
+      if (!existing || !canAccess(user, existing)) {
+        res.status(404).json({ error: "Draft order not found" });
+        return;
+      }
+      await db.delete(draftOrdersTable).where(eq(draftOrdersTable.id, id));
+      res.json({ ok: true });
+    } catch (err) {
+      logger.error({ err }, "Failed to delete draft order");
+      res.status(500).json({ error: "Could not delete draft order" });
+    }
+  });
+  return router;
+})();
+async function ensureDraftOrders() {
+  try {
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "draft_orders" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "user_id" integer NOT NULL,
+          "campaign_name" text NOT NULL,
+          "payload" text DEFAULT '{}' NOT NULL,
+          "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+          "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+        )`);
+  } catch (err) {
+    logger.error({ err }, "Failed to ensure draft_orders table");
+  }
+}
+
 // src/routes/index.ts
 var router9 = (0, import_express9.Router)();
 router9.use(health_default);
@@ -72771,6 +72926,7 @@ router9.use("/admin", admin_default);
 router9.use("/editors", editors_default);
 router9.use("/slots-items", slotsItems_default);
 router9.use("/approved-slots", approvedSlots_default);
+router9.use("/draft-orders", draftOrders_default);
 var routes_default = router9;
 
 // src/app.ts
@@ -72848,6 +73004,7 @@ app_default.listen(port, async (err) => {
   await ensureEditorsItems();
   await ensureSlotsItems();
   await ensureApprovedSlotsItems();
+  await ensureDraftOrders();
   startExecutor();
 });
 /*! Bundled license information:
