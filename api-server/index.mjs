@@ -72628,7 +72628,7 @@ var uploadSlotImage = (0, import_multer.default)({
   fileFilter: slotImageFileFilter,
   limits: { fileSize: 20 * 1024 * 1024, files: 1 }
 }).single("image");
-function makeSlotsRouter(table, label) {
+function makeSlotsRouter(table, label, moveTarget) {
   var router = (0, import_express8.Router)();
   function toPublicSlot(row) {
     return {
@@ -72692,9 +72692,37 @@ function makeSlotsRouter(table, label) {
       res.status(500).json({ error: "Could not delete item" });
     }
   });
+  if (moveTarget) {
+    router.post("/:id/move", requireMainAdmin, async (req, res) => {
+      try {
+        const id = Number(req.params.id);
+        if (!Number.isSafeInteger(id) || id <= 0) {
+          res.status(400).json({ error: "Invalid item id" });
+          return;
+        }
+        const [existing] = await db.select().from(table).where(eq(table.id, id));
+        if (!existing) {
+          res.status(404).json({ error: "Item not found" });
+          return;
+        }
+        const [row] = await db.insert(moveTarget).values({
+          title: existing.title,
+          script: existing.script,
+          imageUrl: existing.imageUrl,
+          imageName: existing.imageName,
+          createdByUserId: existing.createdByUserId
+        }).returning();
+        await db.delete(table).where(eq(table.id, id));
+        res.status(201).json(toPublicSlot(row));
+      } catch (err) {
+        logger.error({ err }, "Failed to move slot item");
+        res.status(500).json({ error: "Could not move item" });
+      }
+    });
+  }
   return router;
 }
-var slotsItems_default = makeSlotsRouter(slotsItemsTable, "slots");
+var slotsItems_default = makeSlotsRouter(slotsItemsTable, "slots", approvedSlotsItemsTable);
 var approvedSlots_default = makeSlotsRouter(approvedSlotsItemsTable, "approved slots");
 async function ensureSlotsItems() {
   try {
