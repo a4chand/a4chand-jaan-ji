@@ -806,7 +806,12 @@
         lastTick = '<span class="prev-ticks ' + (st === "read" ? "read" : st === "delivered" ? "delivered" : "sent") + '">' + (st === "sent" ? "✓" : "✓✓") + "</span>";
       }
       var prevText = last ? (last.body || "") : (c.lastPreview || "");
-      if (last && last.mediaType && last.mediaType !== "text" && !prevText) prevText = last.mediaType === "image" ? "Photo" : last.mediaType === "video" ? "Video" : last.mediaType === "audio" || last.mediaType === "voice" ? "Voice message" : "Document";
+      if (last && (last.mediaType === "image" || last.mediaType === "photo" || last.mediaType === "video")) {
+        // FILENAME FIX: a photo/video preview is its caption, or just
+        // "Photo"/"Video" — never the file name (old messages stored it).
+        var capPrev = captionTextOf(last);
+        prevText = capPrev || (last.mediaType === "video" ? "Video" : "Photo");
+      } else if (last && last.mediaType && last.mediaType !== "text" && !prevText) prevText = last.mediaType === "audio" || last.mediaType === "voice" ? "Voice message" : "Document";
       var prevHtml = lt
         ? '<span class="typing-prev">' + esc(lt.name || "Someone") + (lt.state === "recording" ? " is recording voice…" : " is typing…") + "</span>"
         : "<span>" + lastTick + esc(prevText) + "</span>";
@@ -1148,8 +1153,17 @@
     var b = (m.body || "").trim();
     if (!b) return "";
     try { var fn = decodeURIComponent(String(m.mediaUrl || "").split("/").pop() || ""); if (fn && b === fn) return ""; } catch (e) {}
+    // FILENAME FIX (2026-12-02): the server renames uploads, so the mediaUrl
+    // tail is NOT the original file name (e.g. body "video-1796234982391.mp4"
+    // vs a server id in the URL) — the old check above missed it. A body that
+    // is exactly one file name with a photo/video extension is never a real
+    // caption on a photo/video message, so it shows as NO caption at all.
+    if (/^[^\s\/]+\.(jpe?g|png|gif|webp|heic|heif|bmp|mp4|mov|webm|mkv|avi|3gp)$/i.test(b)) return "";
+    if (m.fileName && b === String(m.fileName)) return "";
+    if (m.mediaName && b === String(m.mediaName)) return "";
     return b;
   }
+
   function fileExt(name) { var parts = String(name || "").split("."); var ext = parts.length > 1 ? parts.pop() : ""; return ext.length > 0 && ext.length <= 5 ? ext.toUpperCase() : "FILE"; }
   function fileCardHtml(m) {
     var name = fileNameOf(m);
@@ -1747,7 +1761,7 @@
       apiPost("/api/chat-v2/messages/" + encodeURIComponent(m.id) + "/delete", { mode: "for-everyone" }).then(function () { clearSelection(); fetchThread(c); });
     } else if (act === "edit") {
       if (m.createdAt && Date.now() - new Date(m.createdAt).getTime() > 15 * 60 * 1000) { showModal("Edit message", "<p>Messages can only be edited within 15 minutes.</p>", "OK"); return; }
-      showModal("Edit message", '<input id="edit-text" type="text" value="' + esc(m.body || "") + '" />', "Save", function () {
+      showModal("Edit message", '<input id="edit-text" type="text" value="' + esc((m.mediaType === "image" || m.mediaType === "photo" || m.mediaType === "video") ? captionTextOf(m) : (m.body || "")) + '" />', "Save", function () {
         var v = $("edit-text").value.trim(); if (!v) return;
         apiPatch("/api/chat-v2/messages/" + encodeURIComponent(m.id), { body: v }).then(function () { fetchThread(c); });
       });
@@ -2617,7 +2631,7 @@
           var rt = opts.replyTo || (replyTarget ? replyTarget.id : null);
           if (idx === 1) clearReply();
           sendMessage(c, {
-            body: (idx === 1 && caption) ? caption : f.name,
+            body: (idx === 1) ? caption : "",  // FILENAME FIX (2026-12-02): never store the file name as the body — no caption means NO text at all
             mediaType: isVideo ? "video" : "image",
             mediaUrl: up.url,
             mediaSize: up.size || f.size,
@@ -3672,8 +3686,8 @@
     items.slice(0, 12).forEach(function (m) {
       var cell = document.createElement("div");
       cell.className = "pm-cell";
-      if (m.mediaType === "video") { cell.innerHTML = '<span class="pm-play">' + svgIcon("play") + '</span>'; cell.addEventListener("click", function () { openMediaViewer(m.mediaUrl, "video", m.body || "", fileNameOf(m), { sender: m.senderName || "Someone", when: m.createdAt, msg: m }); }); }
-      else if (m.mediaUrl) { cell.innerHTML = '<img src="' + esc(m.mediaUrl) + '" alt="" />'; cell.addEventListener("click", function () { openMediaViewer(m.mediaUrl, "image", m.body || "", fileNameOf(m), { sender: m.senderName || "Someone", when: m.createdAt, msg: m }); }); }
+      if (m.mediaType === "video") { cell.innerHTML = '<span class="pm-play">' + svgIcon("play") + '</span>'; cell.addEventListener("click", function () { openMediaViewer(m.mediaUrl, "video", captionTextOf(m), fileNameOf(m), { sender: m.senderName || "Someone", when: m.createdAt, msg: m }); }); }
+      else if (m.mediaUrl) { cell.innerHTML = '<img src="' + esc(m.mediaUrl) + '" alt="" />'; cell.addEventListener("click", function () { openMediaViewer(m.mediaUrl, "image", captionTextOf(m), fileNameOf(m), { sender: m.senderName || "Someone", when: m.createdAt, msg: m }); }); }
       else { cell.innerHTML = svgIcon("link"); cell.addEventListener("click", function () { openLinkViewer(firstUrl(m.body || "")); }); }
       grid.appendChild(cell);
     });
@@ -3979,7 +3993,9 @@
   }
   function exportAllChats() {
     var lines = state.conversations.map(function (c) {
-      return displayName(c) + " — " + ((c.lastMessage && c.lastMessage.body) || c.lastMessage || "") + " (" + fmtDateTime(c.updatedAt || c.createdAt) + ")";
+      var lm = c.lastMessage, lp = "";
+      if (lm) { if (lm.mediaType === "image" || lm.mediaType === "photo" || lm.mediaType === "video") lp = captionTextOf(lm) || (lm.mediaType === "video" ? "Video" : "Photo"); else lp = lm.body || ""; }
+      return displayName(c) + " — " + lp + " (" + fmtDateTime(c.updatedAt || c.createdAt) + ")";
     });
     triggerBlobDownload(new Blob([lines.join("\n")], { type: "text/plain" }), "a4chand-chat-history.txt");
   }
@@ -4364,7 +4380,7 @@
         if (act === "save") viewerSave();
         else if (act === "forward") viewerForward();
         else if (act === "share") { if (navigator.share) navigator.share({ url: viewerState.src || "", title: viewerState.name || "Media" }).catch(function () {}); else copyText(viewerState.src || ""); }
-        else if (act === "info") showModal("Media info", "<p><strong>File:</strong> " + esc(viewerState.name || "Media") + "<br /><strong>Type:</strong> " + esc(viewerState.kind || "") + "<br /><strong>From:</strong> " + esc($("media-viewer-name").textContent || "") + "</p>", "OK");
+        else if (act === "info") showModal("Media info", "<p><strong>Type:</strong> " + esc(viewerState.kind === "video" ? "Video" : "Photo") + (viewerState.msg && viewerState.msg.mediaSize != null ? "<br /><strong>Size:</strong> " + esc(fmtMB(Number(viewerState.msg.mediaSize))) : "") + "<br /><strong>From:</strong> " + esc($("media-viewer-name").textContent || "") + "</p>", "OK");
       });
     });
     armMediaViewerGestures();
