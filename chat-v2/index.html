@@ -136,7 +136,7 @@
           <button id="sel-forward" class="icon-btn" type="button" aria-label="Forward" title="Forward">➡️</button>
           <button id="sel-menu" class="icon-btn" type="button" aria-label="More" title="More">⋮</button>
         </div>
-        <div class="thread-head">
+        <div class="thread-head" id="thread-head">
           <button id="thread-back" class="icon-btn" type="button" aria-label="Back to chats">‹</button>
           <div class="thread-peer" id="thread-peer">
             <div class="avatar" id="thread-avatar">?</div>
@@ -389,6 +389,9 @@
      a new message shows ONLY as the unread badge next to its chat in the
      list; the phone notification bar (service worker / APK) is untouched. -->
 
+<!-- Sheet backdrop: tap outside a sheet to close it -->
+<div id="sheet-backdrop" class="sheet-backdrop hidden"></div>
+
 <!-- Attach sheet -->
 <div id="attach-sheet" class="sheet hidden">
   <div class="sheet-title">Attach</div>
@@ -485,7 +488,7 @@
 <div id="starred-sheet" class="sheet hidden">
   <div class="sheet-title">Starred messages</div>
   <div id="starred-list" class="sheet-list"></div>
-  <p class="hint" id="starred-empty">No starred messages yet — long-press a message and tap ⭐.</p>
+  <p class="hint" id="starred-empty">No starred messages yet — long-press a message and tap the star icon.</p>
 </div>
 <!-- Broadcast lists -->
 <div id="broadcast-sheet" class="sheet hidden">
@@ -539,6 +542,8 @@
 <div id="notifications-sheet" class="sheet hidden">
   <div class="sheet-title">Notifications — tones</div>
   <div class="settings-form">
+    <label class="mini-toggle"><input id="tone-sounds" type="checkbox" checked /> Sounds (send / receive / call)</label>
+    <label class="mini-toggle"><input id="tone-vibrate" type="checkbox" checked /> Vibration with notifications</label>
     <label>Message tone <select id="tone-msg"><option>Default</option><option>Chime</option><option>Beep</option><option>Silent</option></select></label>
     <label>Group tone <select id="tone-group"><option>Default</option><option>Chime</option><option>Beep</option><option>Silent</option></select></label>
     <label>Call tone <select id="tone-call"><option>Default</option><option>Ring</option><option>Beep</option><option>Silent</option></select></label>

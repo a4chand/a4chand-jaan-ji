@@ -37,7 +37,8 @@ function showNotif(item) {
       { action: "reply", title: "Reply", type: "text", placeholder: "Reply…" }
     ],
     renotify: true,
-    silent: false
+    silent: false,
+    vibrate: [120, 60, 120]
   };
   return self.registration.showNotification(title, opts);
 }

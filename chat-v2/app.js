@@ -290,16 +290,276 @@
   var lastConvSig = "";
   var presenceTimer = null;
 
+  // ---------- WhatsApp-style outline SVG icons (no emoji icons anywhere) ----------
+  // Original A4CHAND branding stays; only the ICON STYLE is WhatsApp-like:
+  // clean 24px outline strokes in currentColor. Reaction emojis are NOT
+  // icons and are untouched; message text is never touched by iconizeUI.
+  var IC = {
+    menu: '<line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/>',
+    dots: '<circle cx="12" cy="5" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/><circle cx="12" cy="19" r="1.7" fill="currentColor" stroke="none"/>',
+    back: '<polyline points="15 18 9 12 15 6"/>',
+    close: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
+    plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+    search: '<circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+    chat: '<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>',
+    users: '<path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+    user: '<path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
+    userPlus: '<path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/>',
+    phone: '<path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/>',
+    video: '<polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2" ry="2"/>',
+    camera: '<path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/>',
+    mic: '<path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/>',
+    send: '<line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/>',
+    smile: '<circle cx="12" cy="12" r="10"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/>',
+    paperclip: '<path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/>',
+    reply: '<polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/>',
+    forward: '<polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/>',
+    star: '<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>',
+    info: '<circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>',
+    trash: '<polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
+    edit: '<path d="M17 3a2.83 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"/>',
+    link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
+    lock: '<rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+    shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+    bell: '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
+    eye: '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>',
+    clock: '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+    calendar: '<rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>',
+    keyboard: '<rect x="2" y="6" width="20" height="12" rx="2"/><line x1="6" y1="10" x2="6.01" y2="10"/><line x1="10" y1="10" x2="10.01" y2="10"/><line x1="14" y1="10" x2="14.01" y2="10"/><line x1="18" y1="10" x2="18.01" y2="10"/><line x1="7" y1="14" x2="17" y2="14"/>',
+    pin: '<path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/>',
+    doc: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/>',
+    image: '<rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/>',
+    music: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+    download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+    upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>',
+    play: '<polygon points="7 4 20 12 7 20 7 4" fill="currentColor" stroke="none"/>',
+    pause: '<rect x="6" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="4" width="4" height="16" rx="1" fill="currentColor" stroke="none"/>',
+    key: '<path d="M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4"/>',
+    gem: '<path d="M6 3h12l4 6-10 12L2 9z"/><path d="M2 9h20"/><path d="M12 21L8 9l4-6 4 6-4 12"/>',
+    globe: '<circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>',
+    help: '<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+    clipboard: '<path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/>',
+    megaphone: '<path d="M3 11l14-5v12L3 13v-2z"/><path d="M11.6 16.8a3 3 0 1 1-5.8-1.6"/>',
+    robot: '<rect x="4" y="8" width="16" height="12" rx="2"/><line x1="12" y1="8" x2="12" y2="4"/><circle cx="12" cy="4" r="1.4"/><circle cx="9" cy="13" r="1" fill="currentColor" stroke="none"/><circle cx="15" cy="13" r="1" fill="currentColor" stroke="none"/><line x1="9" y1="17" x2="15" y2="17"/>',
+    save: '<path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/>',
+    flag: '<path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/><line x1="4" y1="22" x2="4" y2="15"/>',
+    exit: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
+    heart: '<path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/>',
+    heartBreak: '<path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/><polyline points="12 7 10 11 13 13 11 17"/>',
+    status: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5" fill="currentColor" stroke="none"/>',
+    check: '<polyline points="20 6 9 17 4 12"/>',
+    checkDouble: '<polyline points="2 13 6 17 11 12"/><polyline points="9 13 13 17 22 8"/>',
+    block: '<circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/>',
+    monitor: '<rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/>',
+    chevDown: '<polyline points="6 9 12 15 18 9"/>',
+    warn: '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+    access: '<circle cx="12" cy="5" r="2"/><path d="M4 9h16"/><path d="M12 9v6"/><path d="M12 15l-3 6"/><path d="M12 15l3 6"/>',
+    gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+    palette: '<circle cx="12" cy="12" r="10"/><circle cx="8.5" cy="10" r="1.3" fill="currentColor" stroke="none"/><circle cx="12" cy="7.5" r="1.3" fill="currentColor" stroke="none"/><circle cx="15.5" cy="10" r="1.3" fill="currentColor" stroke="none"/><path d="M12 22a3.5 3.5 0 0 0 3.5-3.5c0-1.8-1.5-2.6-1.5-4.5"/>'
+  };
+  function svgIcon(name) { var inner = IC[name]; if (!inner) return ""; return '<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + inner + "</svg>"; }
+  // Emoji (as written in the old markup) -> outline icon. Keys are stored
+  // WITHOUT variation selectors; matching tolerates an optional U+FE0F.
+  var EMOJI_ICON = {
+    "📞": "phone", "🎥": "video", "📷": "camera", "🔍": "search", "✏": "edit",
+    "🔗": "link", "📋": "clipboard", "🗑": "trash", "⭐": "star", "★": "star",
+    "ⓘ": "info", "↩": "reply", "➡": "forward", "⋮": "dots", "‹": "back",
+    "✕": "close", "＋": "plus", "☰": "menu", "📅": "calendar", "⌨": "keyboard",
+    "📍": "pin", "👤": "user", "📄": "doc", "🎵": "music", "🖼": "image",
+    "🔔": "bell", "🔒": "lock", "🔐": "lock", "🛡": "shield", "💎": "gem",
+    "🔑": "key", "🎨": "palette", "📣": "megaphone", "🤖": "robot", "💾": "save",
+    "🌐": "globe", "❓": "help", "💔": "heartBreak", "🚪": "exit", "🚩": "flag",
+    "⬆": "upload", "🗂": "doc", "⏱": "clock", "👤➕": "userPlus", "🕐": "clock",
+    "👁": "eye", "⭕": "status", "💬": "chat", "👥": "users", "😀": "smile",
+    "📎": "paperclip", "🎙": "mic", "➤": "send", "📌": "pin", "🚫": "block",
+    "🖥": "monitor", "✓✓": "checkDouble", "✓": "check", "⚠": "warn",
+    "♿": "access", "▶": "play", "⬇": "download", "⌄": "chevDown", "🔓": "lock", "⚙": "gear", "➕": "plus", "🤍": "heart"
+  };
+  var ICONIZE_ROOTS = ["#topbar", "#tabs", ".composer", "#sel-bar", ".thread-head", ".profile-head", ".profile-actions", "#settings-list", ".call-shortcuts", ".sheet", "#view-own-profile .profile-section", ".call-overlay", ".media-viewer-bar", ".link-viewer-bar", "#profile-tabs", "#view-profile .profile-section", ".voice-rec-bar", "#status-viewer .mv-top",     "#view-updates", "#panel-drawer", "#view-own-profile .profile-hero"];
+  // Subtrees iconizeUI must NEVER touch: message text, user names, previews,
+  // reactions, the emoji picker, and hint text that may quote a message.
+  var ICONIZE_SKIP = ".react-row, .emoji-grid, .sheet-list, .hint, #modal-body, #perm-body, #status-viewer-name, #status-viewer-time, .lv-url, #schedule-text-preview, #group-note, #status-note, #settings-note, #bc-note, #rename-title, #chat-menu-title, #thread-name, #thread-presence, #profile-name-sm, #call-name, #profile-name, #profile-sub, #profile-lastseen, #own-name, #own-about, #reply-preview, #chat-menu-title";
+  function iconizeTextNode(tn) {
+    var txt = tn.nodeValue; if (!txt) return;
+    // Longest keys first so multi-emoji keys (👤➕, ✓✓) win over their first char.
+    var keys = Object.keys(EMOJI_ICON).sort(function (a, b) { return b.length - a.length; }), found = null, foundIdx = -1, foundLen = 0;
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      var re = new RegExp(k + "\\uFE0F?");
+      var m = re.exec(txt);
+      if (m) { found = keys[i]; foundIdx = m.index; foundLen = m[0].length; break; }
+    }
+    if (!found) return;
+    var frag = document.createDocumentFragment();
+    var before = txt.slice(0, foundIdx), after = txt.slice(foundIdx + foundLen);
+    if (before) frag.appendChild(document.createTextNode(before));
+    var span = document.createElement("span"); span.className = "ic-wrap"; span.innerHTML = svgIcon(EMOJI_ICON[found]);
+    frag.appendChild(span);
+    if (after) frag.appendChild(document.createTextNode(after));
+    // Collect the text nodes BEFORE replaceChild: the fragment is emptied by it.
+    var kids = []; for (var j = 0; j < frag.childNodes.length; j++) kids.push(frag.childNodes[j]);
+    tn.parentNode.replaceChild(frag, tn);
+    if (after) kids.forEach(function (k) { if (k.nodeType === 3) iconizeTextNode(k); });
+  }
+  function iconizeUI(onlySelectors) {
+    var sels = onlySelectors || ICONIZE_ROOTS;
+    var roots = [];
+    sels.forEach(function (sel) { document.querySelectorAll(sel).forEach(function (el) { roots.push(el); }); });
+    if (!onlySelectors) {
+      document.querySelectorAll("#thread-body .voice-play, #thread-body .play-badge, #thread-body .msg-dl-btn, #thread-body .msg-media-ph").forEach(function (el) { roots.push(el); });
+      document.querySelectorAll("#call-list .call-back-btn, #chat-list .fav").forEach(function (el) { roots.push(el); });
+    }
+    roots.forEach(function (root) {
+      var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, { acceptNode: function (n) {
+        var p = n.parentElement;
+        if (p && p.closest && p.closest(ICONIZE_SKIP)) return NodeFilter.FILTER_REJECT;
+        if (p && p.closest && p.closest(".ic-wrap")) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+      } });
+      var list = []; while (walker.nextNode()) list.push(walker.currentNode);
+      list.forEach(iconizeTextNode);
+    });
+    // FAB: exactly ONE icon (WhatsApp new-chat bubble) — never bubble+plus overlap.
+    var fab = $("fab-new-chat"); if (fab) fab.innerHTML = svgIcon("chat");
+    // Add-status "+" avatar: one clean plus icon.
+    var ms = document.querySelector("#my-status .avatar");
+    if (ms && ms.textContent.trim() === "＋") ms.innerHTML = svgIcon("plus");
+    // Reply-preview cancel X (inside #reply-preview, which iconize skips to protect quoted text).
+    var rpc = $("reply-preview-cancel"); if (rpc && rpc.textContent.trim() === "✕") rpc.innerHTML = svgIcon("close");
+  }
+
+  // ---------- Sounds (WhatsApp-style, WebAudio tones — never breaks the app) ----------
+  // No audio files: tones are tiny oscillator blips, built on first use.
+  // Every call is try/catch-guarded; if audio is unavailable the app just
+  // stays silent. Autoplay policy: the AudioContext is created/resumed
+  // inside user-gesture paths (send/tap) and on incoming events.
+  var audioCtx = null;
+  function soundCtx() { try { if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)(); if (audioCtx && audioCtx.state === "suspended") audioCtx.resume(); return audioCtx; } catch (e) { return null; } }
+  function soundPrefs() { var p = lsGet("notifSounds"); var t = lsGet("tones"); return { enabled: p.enabled !== false, vibrate: p.vibrate !== false, toneMsg: (p.toneMsg || t.msg || "Default"), toneGroup: (p.toneGroup || t.group || "Default"), toneCall: (p.toneCall || t.call || "Default") }; }
+  function tonePattern(kind) {
+    var p = soundPrefs();
+    var t = kind === "group" ? p.toneGroup : kind === "call" ? p.toneCall : p.toneMsg;
+    if (t === "Silent") return null;
+    if (t === "Beep") return { notes: [[880, 0.09]], gap: 0 };
+    if (t === "Chime") return { notes: [[1046, 0.12], [1318, 0.16]], gap: 0.09 };
+    return { notes: [[880, 0.1], [1174, 0.14]], gap: 0.08 };
+  }
+  function playTone(kind) {
+    try {
+      var p = soundPrefs(); if (!p.enabled) return;
+      var pat = kind === "send" ? { notes: [[660, 0.06]], gap: 0 } : kind === "ring" ? { notes: [[880, 0.18], [659, 0.18]], gap: 0.35 } : tonePattern(kind);
+      if (!pat) return;
+      var ctx = soundCtx(); if (!ctx) return;
+      var t0 = ctx.currentTime + 0.01;
+      pat.notes.forEach(function (n, i) {
+        var o = ctx.createOscillator(), g = ctx.createGain();
+        o.type = "sine"; o.frequency.value = n[0];
+        var start = t0 + i * (n[1] + pat.gap);
+        g.gain.setValueAtTime(0.0001, start);
+        g.gain.exponentialRampToValueAtTime(0.12, start + 0.015);
+        g.gain.exponentialRampToValueAtTime(0.0001, start + n[1]);
+        o.connect(g); g.connect(ctx.destination);
+        o.start(start); o.stop(start + n[1] + 0.05);
+      });
+    } catch (e) {}
+  }
+  function buzz(ms) { try { var p = soundPrefs(); if (p.enabled && p.vibrate && navigator.vibrate) navigator.vibrate(ms || 80); } catch (e) {} }
+  function playSendSound() { playTone("send"); }
+  var playedSoundIds = {};
+  function playReceiveSound(kind, id) {
+    if (id) { if (playedSoundIds[String(id)]) return; playedSoundIds[String(id)] = true; }
+    playTone(kind || "msg"); buzz(120);
+  }
+  var ringTimer = null;
+  function startRingtone() {
+    stopRingtone();
+    try { if (!soundPrefs().enabled || soundPrefs().toneCall === "Silent") return; } catch (e) {}
+    playTone("ring");
+    ringTimer = setInterval(function () { playTone("ring"); }, 1600);
+  }
+  function stopRingtone() { if (ringTimer) { clearInterval(ringTimer); ringTimer = null; } }
+
+
   // ---------- sheets / modal helpers ----------
+  // CLOSE RULE (2026-12-02 fix): every sheet/viewer/modal closes via X
+  // button, tapping the backdrop/outside, swiping down, or the phone back
+  // button. Overlay opens push one history state each; a programmatic
+  // close pops its own state (expectPop) so back stays balanced, and a
+  // hardware back press closes the topmost overlay one layer at a time.
+  // If the APK wrapper swallows back (closes the app instead of going
+  // back in the WebView), the in-page back handling cannot run — X /
+  // backdrop / swipe-down still close everything.
   var openSheetEl = null;
-  function showSheet(el) { hideSheets(); if (el) { el.classList.remove("hidden"); openSheetEl = el; } }
-  function hideSheets() { document.querySelectorAll(".sheet").forEach(function (s) { s.classList.add("hidden"); }); openSheetEl = null; var m = $("modal"); if (m) m.classList.add("hidden"); }
+  var overlayDepth = 0, expectPop = false;
+  function pushOverlayState() { try { history.pushState({ a4cv2: 1 }, ""); overlayDepth++; } catch (e) {} }
+  function consumeOverlayState() { if (overlayDepth > 0) { overlayDepth--; expectPop = true; try { history.back(); } catch (e) { expectPop = false; } } }
+  function showSheetBackdrop() { var b = $("sheet-backdrop"); if (b) b.classList.remove("hidden"); }
+  function hideSheetBackdrop() { var b = $("sheet-backdrop"); if (b) b.classList.add("hidden"); }
+  function showSheet(el) { hideSheets(); if (el) { el.classList.remove("hidden"); openSheetEl = el; showSheetBackdrop(); pushOverlayState(); } }
+  function hideSheets() {
+    var had = !!openSheetEl;
+    document.querySelectorAll(".sheet").forEach(function (s) { s.classList.add("hidden"); });
+    openSheetEl = null;
+    var m = $("modal");
+    if (m && !m.classList.contains("hidden")) { had = true; m.classList.add("hidden"); }
+    hideSheetBackdrop();
+    if (had) consumeOverlayState();
+  }
+  function closeTopOverlay() {
+    if (!$("media-viewer").classList.contains("hidden")) { closeMediaViewer(); return true; }
+    if (!$("link-viewer").classList.contains("hidden")) { closeLinkViewer(); return true; }
+    if (!$("status-viewer").classList.contains("hidden")) { closeStatusViewer(); return true; }
+    if (!$("modal").classList.contains("hidden")) { $("modal").classList.add("hidden"); consumeOverlayState(); return true; }
+    if (openSheetEl) { hideSheets(); return true; }
+    return false;
+  }
+  window.addEventListener("popstate", function () {
+    if (expectPop) { expectPop = false; return; }
+    if (overlayDepth > 0) overlayDepth--;
+    closeTopOverlay();
+  });
+  document.addEventListener("keydown", function (ev) { if (ev.key === "Escape") closeTopOverlay(); });
   function showModal(title, bodyHtml, okLabel, onOk) {
     $("modal-title").textContent = title; $("modal-body").innerHTML = bodyHtml;
     $("modal-ok").textContent = okLabel || "OK";
     $("modal").classList.remove("hidden");
-    $("modal-ok").onclick = function () { $("modal").classList.add("hidden"); if (onOk) onOk(); };
-    $("modal-cancel").onclick = function () { $("modal").classList.add("hidden"); };
+    pushOverlayState();
+    $("modal-ok").onclick = function () { $("modal").classList.add("hidden"); consumeOverlayState(); if (onOk) onOk(); };
+    $("modal-cancel").onclick = function () { $("modal").classList.add("hidden"); consumeOverlayState(); };
+  }
+  // X button on every sheet (in the title row when there is one, floating
+  // top-right otherwise), backdrop tap, and swipe-down-to-close.
+  function armSheetSwipe(sh) {
+    var sy = 0, dy = 0, dragging = false;
+    sh.addEventListener("touchstart", function (ev) { var t = ev.touches[0]; if (t) { sy = t.clientY; dy = 0; dragging = false; } }, { passive: true });
+    sh.addEventListener("touchmove", function (ev) {
+      var t = ev.touches[0]; if (!t) return;
+      dy = t.clientY - sy;
+      if (dy > 10 && sh.scrollTop <= 0) { dragging = true; sh.classList.add("dragging"); sh.style.transform = "translateY(" + dy + "px)"; }
+    }, { passive: true });
+    sh.addEventListener("touchend", function () {
+      if (!dragging) return;
+      dragging = false; sh.classList.remove("dragging"); sh.style.transform = "";
+      if (dy > 90) hideSheets();
+    }, { passive: true });
+    sh.addEventListener("touchcancel", function () { dragging = false; sh.classList.remove("dragging"); sh.style.transform = ""; }, { passive: true });
+  }
+  function armSheets() {
+    document.querySelectorAll(".sheet").forEach(function (sh) {
+      if (!sh.querySelector(".sheet-x")) {
+        var title = sh.querySelector(".sheet-title");
+        var x = document.createElement("button");
+        x.type = "button"; x.className = "sheet-x"; x.setAttribute("aria-label", "Close"); x.innerHTML = svgIcon("close");
+        x.addEventListener("click", function (ev) { ev.stopPropagation(); hideSheets(); });
+        if (title) title.appendChild(x);
+        else { sh.classList.add("has-x"); sh.insertBefore(x, sh.firstChild); }
+      }
+      armSheetSwipe(sh);
+    });
+    var bd = $("sheet-backdrop");
+    if (bd) bd.addEventListener("click", function () { hideSheets(); });
+    var md = $("modal");
+    if (md) md.addEventListener("click", function (ev) { if (ev.target === md) { md.classList.add("hidden"); consumeOverlayState(); } });
   }
 
   // ---------- media permissions (ROOT CAUSE FIX, 2026-11-29) ----------
@@ -526,7 +786,7 @@
         lastTick = '<span class="prev-ticks ' + (st === "read" ? "read" : st === "delivered" ? "delivered" : "sent") + '">' + (st === "sent" ? "✓" : "✓✓") + "</span>";
       }
       var prevText = last ? (last.body || "") : (c.lastPreview || "");
-      if (last && last.mediaType && last.mediaType !== "text" && !prevText) prevText = last.mediaType === "image" ? "🖼️ Photo" : last.mediaType === "video" ? "🎥 Video" : last.mediaType === "audio" || last.mediaType === "voice" ? "🎙️ Voice message" : "📄 Document";
+      if (last && last.mediaType && last.mediaType !== "text" && !prevText) prevText = last.mediaType === "image" ? "Photo" : last.mediaType === "video" ? "Video" : last.mediaType === "audio" || last.mediaType === "voice" ? "Voice message" : "Document";
       var prevHtml = lt
         ? '<span class="typing-prev">' + esc(lt.name || "Someone") + (lt.state === "recording" ? " is recording voice…" : " is typing…") + "</span>"
         : "<span>" + lastTick + esc(prevText) + "</span>";
@@ -542,6 +802,7 @@
       attachChatLongPress(row, c);
       list.appendChild(row);
     });
+    iconizeUI(["#chat-list .fav"]);
   }
   function attachChatLongPress(row, c) {
     var timer = null;
@@ -555,8 +816,8 @@
     $("chat-menu-title").textContent = displayName(c);
     var pinBtn = document.querySelector('#chat-menu [data-chat-act="pin"]');
     var favBtn = document.querySelector('#chat-menu [data-chat-act="favorite"]');
-    if (pinBtn) pinBtn.textContent = (c.isPinned ? "📌 Unpin" : "📌 Pin");
-    if (favBtn) favBtn.textContent = (c.isFavorite ? "⭐ Unfavorite" : "⭐ Favorite");
+    if (pinBtn) pinBtn.innerHTML = svgIcon("pin") + " " + (c.isPinned ? "Unpin" : "Pin");
+    if (favBtn) favBtn.innerHTML = svgIcon("star") + " " + (c.isFavorite ? "Unfavorite" : "Favorite");
     showSheet($("chat-menu"));
   }
   function handleChatAction(act) {
@@ -634,10 +895,17 @@
       if (!j) return;
       var msgs = Array.isArray(j) ? j : (j.messages || []);
       if (state.openConv && String(state.openConv.id) === String(c.id)) {
+        // New peer messages since the last fetch: pop animation + receive sound.
+        var hadPrev = (state.threadMessages || []).length > 0;
+        var prevIds = {}; (state.threadMessages || []).forEach(function (m) { prevIds[String(m.id)] = true; });
+        var freshPeer = msgs.filter(function (m) { return !prevIds[String(m.id)] && String(m.senderId) !== String(me && me.id); });
+        state.popMsgIds = {};
+        if (hadPrev) freshPeer.forEach(function (m) { state.popMsgIds[String(m.id)] = true; });
         state.threadMessages = msgs;
         msgs.forEach(function (mm) { replyCache[String(mm.id)] = mm; });
         if (msgs.length) { var lm = msgs[msgs.length - 1]; lastStatusByConv[String(c.id)] = { status: lm.status || "sent", senderId: lm.senderId }; }
         renderThread(c);
+        if (hadPrev) freshPeer.forEach(function (m) { playReceiveSound(isGroupConv(c) ? "group" : "msg", m.id); });
         // The other side is looking at this thread: mark their messages
         // read as soon as they arrive here, so THEIR double tick turns
         // blue within ~2s instead of only when I reopen the chat.
@@ -750,7 +1018,7 @@
       var parts = list.map(function (t) {
         var name = esc(t.name || "Someone");
         return t.state === "recording"
-          ? '🎙️ ' + name + ' is recording voice… <span class="rec-dot sm"></span>'
+          ? svgIcon("mic") + " " + name + ' is recording voice… <span class="rec-dot sm"></span>'
           : name + ' is typing<span class="tdots"><i>.</i><i>.</i><i>.</i></span>';
       });
       el.innerHTML = parts.join(" · ");
@@ -781,10 +1049,16 @@
         sep.textContent = dd.toDateString() === now.toDateString() ? "Today" : dd.toDateString() === y.toDateString() ? "Yesterday" : MONTHS[dd.getMonth()] + " " + dd.getDate() + ", " + dd.getFullYear();
         body.appendChild(sep);
       }
-      body.appendChild(groupMsgRow(c, m, msgNode(c, m)));
+      var node = groupMsgRow(c, m, msgNode(c, m));
+      if ((animateSentId && String(m.id) === String(animateSentId)) || (state.popMsgIds && state.popMsgIds[String(m.id)])) node.classList.add("msg-pop");
+      body.appendChild(node);
     });
-    body.scrollTop = body.scrollHeight;
+    animateSentId = null; state.popMsgIds = {};
+    // Instant scroll to bottom: CSS smooth-scroll would make every 2s poll re-render glide.
+    var prevSb = body.style.scrollBehavior; body.style.scrollBehavior = "auto"; body.scrollTop = body.scrollHeight; body.style.scrollBehavior = prevSb;
     applySelectionClasses();
+    // Swap any emoji icons inside re-rendered thread controls (play/download).
+    iconizeUI(["#thread-body .voice-play", "#thread-body .play-badge", "#thread-body .msg-dl-btn", "#thread-body .msg-media-ph"]);
   }
   // Downloaded media blobs, keyed by message id: the thread re-renders on
   // every 2s poll, so a downloaded video/photo must survive re-renders
@@ -803,7 +1077,7 @@
   function dlButtonHtml(m, label) {
     var name = "";
     try { name = decodeURIComponent(String(m.mediaUrl || "").split("/").pop() || "media"); } catch (e) { name = "media"; }
-    return '<button class="msg-dl-btn" type="button" data-dl="' + esc(m.mediaUrl || "") + '" data-name="' + esc(name) + '">' + esc(label || "⬇ Download") + "</button>";
+    return '<button class="msg-dl-btn" type="button" data-dl="' + esc(m.mediaUrl || "") + '" data-name="' + esc(name) + '">' + svgIcon("download") + " " + esc(label || "Download") + "</button>";
   }
   // ---------- linkify / quotes / file cards / view-once text ----------
   var URL_RE = /(https?:\/\/[^\s<]+)/g;
@@ -817,13 +1091,13 @@
   function firstUrl(txt) { var m = String(txt || "").match(/https?:\/\/[^\s<]+/); return m ? m[0] : null; }
   function msgLabel(m) {
     var mt = m.mediaType || "text";
-    if (mt === "image" || mt === "photo") return "🖼️ Photo";
-    if (mt === "video") return "🎥 Video";
-    if (mt === "audio" || mt === "voice") return "🎙️ Voice message";
-    if (mt === "document") return "📄 " + (m.body || "Document");
-    if (mt === "location") return "📍 Location";
-    if (mt === "contact") return "👤 Contact";
-    if (mt === "gift") return "🎁 Gift";
+    if (mt === "image" || mt === "photo") return "Photo";
+    if (mt === "video") return "Video";
+    if (mt === "audio" || mt === "voice") return "Voice message";
+    if (mt === "document") return m.body || "Document";
+    if (mt === "location") return "Location";
+    if (mt === "contact") return "Contact";
+    if (mt === "gift") return "Gift";
     return m.body || "";
   }
   function replyPreviewText(m) {
@@ -855,8 +1129,8 @@
   function voTextHtml(m) {
     voTextCache[String(m.id)] = m.body || "";
     if (voRevealed[String(m.id)]) return linkify(m.body || "");
-    if (viewedOnceText(String(m.id))) return '<span class="view-once">👁️ View once message — already viewed</span>';
-    return '<span class="view-once" data-vo-text="' + esc(String(m.id)) + '" style="cursor:pointer">👁️ View once message — tap to view</span>';
+    if (viewedOnceText(String(m.id))) return '<span class="view-once">' + svgIcon("eye") + " View once message — already viewed</span>";
+    return '<span class="view-once" data-vo-text="' + esc(String(m.id)) + '" style="cursor:pointer">' + svgIcon("eye") + " View once message — tap to view</span>";
   }
   // Group sender colours (one colour per member, WhatsApp-style).
   var SENDER_COLORS = ["#128c7e", "#7b1fa2", "#c2185b", "#1565c0", "#ef6c00", "#2e7d32", "#6a1b9a", "#00838f"];
@@ -870,7 +1144,11 @@
     var isMedia = (mt === "image" || mt === "photo" || mt === "video");
     if (isMedia) d.classList.add("media-msg");
     var q = quoteFor(m);
-    if (q) inner += '<div class="msg-quote" data-qtarget="' + esc(String(q.id || "")) + '"><span class="q-name">' + esc(q.name) + '</span><span class="q-text">' + esc(q.text) + "</span></div>";
+    // BUG 2 FIX (2026-12-02): the quote used to be built into `inner` and
+    // then DISCARDED by the plain-text branch below (`inner = linkify(...)`),
+    // so a sent reply arrived as a simple message. Build it separately and
+    // prepend it AFTER the body is computed (below, before link actions).
+    var qHtml = q ? '<div class="msg-quote" data-qtarget="' + esc(String(q.id || "")) + '"><span class="q-name">' + esc(q.name) + '</span><span class="q-text">' + esc(q.text) + "</span></div>" : "";
     if (m.deletedForAll || m.body === null) inner = '<span class="view-once">This message was deleted</span>';
     else if (mt === "image" || mt === "photo") {
       if (m.mediaUrl) {
@@ -878,43 +1156,47 @@
         if (mediaBlobCache[m.id] || autoDlEnabled("image")) {
           inner += '<div class="msg-media-wrap" data-viewer-src="' + esc(src) + '" data-viewer-kind="image" data-viewer-cap="' + esc(m.body || "") + '"><img class="msg-media" src="' + esc(src) + '" alt="" /></div>';
         } else {
-          inner += '<div class="msg-media-ph" data-kind="image">🖼️ Photo ' + mediaSizeLabel(m) + '<br /><span class="hint">Tap Download to load it</span></div>';
+          inner += '<div class="msg-media-ph" data-kind="image">' + svgIcon("image") + " Photo " + mediaSizeLabel(m) + '<br /><span class="hint">Tap Download to load it</span></div>';
         }
-        inner += '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "⬇ Download") + "</div>";
-      } else inner = "🖼️ Photo";
+        inner += '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "Download") + "</div>";
+      } else inner = svgIcon("image") + " Photo";
       inner += (m.body ? '<span class="msg-cap">' + linkify(m.body) + "</span>" : "") + (m.viewOnce ? ' <span class="view-once">(view once)</span>' : "");
     }
     else if (mt === "video") {
       if (m.mediaUrl) {
         var vsrc = mediaBlobCache[m.id] || m.mediaUrl;
         if (mediaBlobCache[m.id]) {
-          inner += '<div class="video-thumb" data-viewer-src="' + esc(vsrc) + '" data-viewer-kind="video" data-viewer-cap="' + esc(m.body || "") + '"><span class="play-badge">▶</span><span class="vid-dur">' + esc(fmtDur(m.durationSec || 0)) + "</span></div>";
+          inner += '<div class="video-thumb" data-viewer-src="' + esc(vsrc) + '" data-viewer-kind="video" data-viewer-cap="' + esc(m.body || "") + '"><span class="play-badge">' + svgIcon("play") + '</span><span class="vid-dur">' + esc(fmtDur(m.durationSec || 0)) + "</span></div>";
         } else {
-          inner += '<div class="msg-media-ph" data-kind="video">🎥 Video ' + mediaSizeLabel(m) + '<br /><span class="hint dl-status">Tap Download to load it</span></div>';
+          inner += '<div class="msg-media-ph" data-kind="video">' + svgIcon("video") + " Video " + mediaSizeLabel(m) + '<br /><span class="hint dl-status">Tap Download to load it</span></div>';
         }
-        inner += '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "⬇ Download") + "</div>";
-      } else inner = "🎥 Video";
+        inner += '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "Download") + "</div>";
+      } else inner = svgIcon("video") + " Video";
       inner += (m.body ? '<span class="msg-cap">' + linkify(m.body) + "</span>" : "") + (m.viewOnce ? ' <span class="view-once">(view once)</span>' : "");
     }
     else if (mt === "audio" || mt === "voice") {
       var audioUrl = m.mediaUrl || "";
       if (audioUrl && /\.webm$/i.test(audioUrl)) audioUrl += "?audio=1";
       inner = m.mediaUrl
-        ? '<div class="voice-player"><button class="voice-play" type="button" aria-label="Play voice message">▶</button>' +
+        ? '<div class="voice-player"><button class="voice-play" type="button" aria-label="Play voice message">' + svgIcon("play") + '</button>' +
           '<div class="voice-track"><div class="voice-fill"></div></div>' +
           '<span class="voice-time">' + esc(fmtDur(0) + " / " + fmtDur(m.durationSec || 0)) + "</span></div>" +
           '<audio class="msg-media msg-audio" src="' + esc(audioUrl) + '" preload="metadata"></audio>' +
-          '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "⬇ Save") + "</div>"
-        : "🎙️ Voice message";
+          '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "Save") + "</div>"
+        : "Voice message";
       if (m.durationSec && !m.mediaUrl) inner += " (" + m.durationSec + "s)";
     }
     else if (mt === "document") {
-      inner = m.mediaUrl ? fileCardHtml(m) : "📄 " + esc(m.body || "Document");
+      inner = m.mediaUrl ? fileCardHtml(m) : svgIcon("doc") + " " + esc(m.body || "Document");
     }
-    else if (mt === "text" && m.viewOnce && !mine) {
-      inner = voTextHtml(m);
+    else if (mt === "text" && m.viewOnce) {
+      // Sender sees a view-once placeholder (WhatsApp: you cannot view your
+      // own view-once message); the receiver taps once to reveal it.
+      inner = mine ? '<span class="view-once">' + svgIcon("eye") + " View once message</span>" : voTextHtml(m);
     }
     else inner = linkify(m.body || "");
+    // BUG 2 FIX: prepend the quote (skipped for deleted messages).
+    if (qHtml && !(m.deletedForAll || m.body === null)) inner = qHtml + inner;
     // Link actions under a link message (Copy link / Open in Chrome / Open).
     var url = (mt === "text" && !m.viewOnce) ? firstUrl(m.body || "") : null;
     if (url) inner += '<div class="link-actions"><button type="button" data-link-act="copy" data-link-url="' + esc(url) + '">Copy link</button><button type="button" data-link-act="chrome" data-link-url="' + esc(url) + '">Open in Chrome</button><button type="button" data-link-act="open" data-link-url="' + esc(url) + '">Open</button></div>';
@@ -924,7 +1206,7 @@
     }
     var react = reactGet(c.id, m.id);
     var star = isStarred(c.id, m.id);
-    d.innerHTML = inner + (m.edited ? ' <span class="edited">(edited)</span>' : "") + (star ? '<span class="msg-star">⭐</span>' : "") +
+    d.innerHTML = inner + (m.edited ? ' <span class="edited">(edited)</span>' : "") + (star ? '<span class="msg-star">' + svgIcon("star") + '</span>' : "") +
       '<span class="msg-time">' + esc(fmtTime(m.createdAt)) + ticksHtml(Object.assign({}, m, { mine: mine })) + "</span>" +
       (react ? '<span class="msg-react">' + esc(react) + "</span>" : "");
     wireMsgMedia(d, m);
@@ -967,21 +1249,25 @@
     }
     $("media-viewer-cap").textContent = caption || "";
     $("media-viewer").classList.remove("hidden");
+    pushOverlayState();
   }
   function closeMediaViewer() {
+    if ($("media-viewer").classList.contains("hidden")) return;
     var v = $("media-viewer-body").querySelector("video");
     if (v) { try { v.pause(); } catch (e) {} }
     $("media-viewer").classList.add("hidden");
     $("media-viewer-body").innerHTML = "";
     viewerState = { src: null, kind: null, name: null };
+    consumeOverlayState();
   }
   function openLinkViewer(url) {
     if (!url) return;
     $("link-viewer-url").textContent = url;
     $("link-viewer-frame").src = url;
     $("link-viewer").classList.remove("hidden");
+    pushOverlayState();
   }
-  function closeLinkViewer() { $("link-viewer").classList.add("hidden"); $("link-viewer-frame").src = "about:blank"; }
+  function closeLinkViewer() { if ($("link-viewer").classList.contains("hidden")) return; $("link-viewer").classList.add("hidden"); $("link-viewer-frame").src = "about:blank"; consumeOverlayState(); }
   // "Open in Chrome": in a normal browser this opens a new tab; inside the
   // A4CHAND APK WebView it hands the URL to the system browser when the
   // wrapper allows it, otherwise it opens in the WebView. window.open is
@@ -1072,11 +1358,11 @@
       };
       audio.addEventListener("loadedmetadata", fmtVoiceTime);
       audio.addEventListener("timeupdate", fmtVoiceTime);
-      audio.addEventListener("ended", function () { if (playBtn) playBtn.textContent = "▶"; });
+      audio.addEventListener("ended", function () { if (playBtn) playBtn.innerHTML = svgIcon("play"); });
       if (playBtn) playBtn.addEventListener("click", function (ev) {
         ev.stopPropagation();
-        if (audio.paused) { var p = audio.play(); if (p && p.catch) p.catch(function () {}); playBtn.textContent = "⏸"; }
-        else { audio.pause(); playBtn.textContent = "▶"; }
+        if (audio.paused) { var p = audio.play(); if (p && p.catch) p.catch(function () {}); playBtn.innerHTML = svgIcon("pause"); }
+        else { audio.pause(); playBtn.innerHTML = svgIcon("play"); }
       });
       if (track) track.addEventListener("click", function (ev) {
         ev.stopPropagation();
@@ -1143,21 +1429,57 @@
       if (btn) startDownload(btn);
     }
   }
+  var swipeHintEl = null;
+  function showSwipeHint(node, dx) {
+    if (!swipeHintEl) {
+      swipeHintEl = document.createElement("div");
+      swipeHintEl.id = "swipe-hint";
+      swipeHintEl.className = "swipe-hint hidden";
+      swipeHintEl.innerHTML = svgIcon("reply");
+      $("thread-body").appendChild(swipeHintEl);
+    }
+    swipeHintEl.style.top = (node.offsetTop + node.offsetHeight / 2 - 19) + "px";
+    swipeHintEl.style.left = Math.max(8, node.offsetLeft - 46) + "px";
+    swipeHintEl.style.opacity = String(Math.min(1, dx / 50));
+    swipeHintEl.classList.remove("hidden");
+  }
+  function hideSwipeHint() { if (swipeHintEl) swipeHintEl.classList.add("hidden"); }
+  function resetSwipe(node) {
+    node.style.transform = "";
+    node.classList.remove("swiping");
+    hideSwipeHint();
+  }
   function attachLongPress(node, c, m, mine) {
-    var timer = null, sx = 0, sy = 0;
+    var timer = null, sx = 0, sy = 0, swiping = false, swipeDx = 0;
     node.addEventListener("contextmenu", function (ev) { ev.preventDefault(); enterSelectionMode(c, m); });
     node.addEventListener("touchstart", function (ev) {
       var t = ev.touches && ev.touches[0]; if (t) { sx = t.clientX; sy = t.clientY; }
+      swiping = false; swipeDx = 0;
       timer = setTimeout(function () { enterSelectionMode(c, m); }, 550);
     }, { passive: true });
-    node.addEventListener("touchmove", function () { clearTimeout(timer); }, { passive: true });
+    node.addEventListener("touchmove", function (ev) {
+      clearTimeout(timer);
+      var t = ev.touches && ev.touches[0]; if (!t) return;
+      var dx = t.clientX - sx, dy = t.clientY - sy;
+      // Swipe right = reply, WITH animation: the message slides under the
+      // finger and a reply icon appears behind it; only a full swipe opens
+      // the reply composer — a short drag snaps back.
+      if (selState.ids.length === 0 && dx > 12 && Math.abs(dy) < 40) {
+        swiping = true; swipeDx = Math.min(dx, 90);
+        node.style.transform = "translateX(" + swipeDx + "px)";
+        node.classList.add("swiping");
+        showSwipeHint(node, swipeDx);
+      } else if (swiping && dx <= 12) { swiping = false; swipeDx = 0; resetSwipe(node); }
+    }, { passive: true });
     node.addEventListener("touchend", function (ev) {
       clearTimeout(timer);
-      // Swipe right on a message = reply (WhatsApp gesture).
       var t = ev.changedTouches && ev.changedTouches[0];
-      if (t && selState.ids.length === 0 && (t.clientX - sx) > 60 && Math.abs(t.clientY - sy) < 30) setReply(m);
+      var wasSwipe = swiping && swipeDx >= 60;
+      resetSwipe(node);
+      if (t && selState.ids.length === 0 && wasSwipe) setReply(m);
+      else if (t && selState.ids.length === 0 && (t.clientX - sx) > 60 && Math.abs(t.clientY - sy) < 30) setReply(m);
     }, { passive: true });
-    node.addEventListener("touchcancel", function () { clearTimeout(timer); }, { passive: true });
+    node.addEventListener("touchcancel", function () { clearTimeout(timer); resetSwipe(node); }, { passive: true });
     node.addEventListener("click", function () {
       // While selection mode is on, a tap toggles the message in/out.
       if (selState.ids.length) toggleSelection(c, m);
@@ -1216,12 +1538,15 @@
     selState = { convId: null, ids: [] };
     $("sel-bar").classList.add("hidden");
     $("react-bar").classList.add("hidden");
+    var th = $("thread-head"); if (th) th.classList.remove("hidden");
     applySelectionClasses();
   }
   function showSelBar() {
     $("sel-count").textContent = String(selCount());
     $("sel-bar").classList.remove("hidden");
     $("react-bar").classList.remove("hidden");
+    // WhatsApp replaces the chat header with the selection bar (no double header).
+    var th = $("thread-head"); if (th) th.classList.add("hidden");
   }
   function applySelectionClasses() {
     document.querySelectorAll("#thread-body .msg").forEach(function (el) {
@@ -1377,6 +1702,7 @@
       apiPost("/api/chat-v2/conversations/" + encodeURIComponent(it.convId) + "/messages", it.payload);
     });
   }
+  var animateSentId = null;
   function sendText() {
     var c = state.openConv; if (!c) return;
     var inp = $("composer-input"); var text = inp.value.trim(); if (!text) return;
@@ -1385,10 +1711,13 @@
     publishTyping("none"); // sent: the "typing..." indicator clears at once
     // Optimistic bubble (status "sent" = single grey tick) then re-fetch for the real tick.
     var rt = replyTarget ? replyTarget.id : null;
-    state.threadMessages.push({ id: "tmp-" + uid(), conversationId: c.id, senderId: me && me.id, senderName: me && me.name, body: text, mediaType: "text", status: "sent", createdAt: new Date().toISOString(), replyTo: rt || undefined });
+    var vo = nextViewOnce; nextViewOnce = false; $("send-vo-badge").classList.add("hidden");
+    var tmpId = "tmp-" + uid();
+    animateSentId = tmpId;
+    state.threadMessages.push({ id: tmpId, conversationId: c.id, senderId: me && me.id, senderName: me && me.name, body: text, mediaType: "text", status: "sent", createdAt: new Date().toISOString(), replyTo: rt || undefined, viewOnce: vo || undefined });
     renderThread(c);
     clearReply();
-    var vo = nextViewOnce; nextViewOnce = false; $("send-vo-badge").classList.add("hidden");
+    playSendSound();
     sendMessage(c, { body: text, replyTo: rt || undefined, viewOnce: vo || undefined });
   }
   function updateComposerToggle() {
@@ -1477,6 +1806,8 @@
       // the sender's tick goes double. Calls need nothing here: the
       // incoming-call overlay is polled separately every 2s.
       if (n.refType === "chat_v2_conversation" && n.refId) ackDelivered(n.refId, "n" + String(n.id));
+      // Foreground, different chat: soft receive sound + vibration (deduped by notif id).
+      playReceiveSound("msg", "n" + String(n.id));
     });
   }
   function notifySystem(n) {
@@ -1564,6 +1895,7 @@
       row.addEventListener("click", function () { openChat(c); });
       list.appendChild(row);
     });
+    iconizeUI(["#call-list .call-back-btn"]);
   }
   function fetchCalls() {
     api("/api/chat-v2/calls").then(function (j) {
@@ -1584,6 +1916,7 @@
       var st = peer.iceConnectionState;
       if (st === "connected" || st === "completed") {
         activeCall.mediaConnected = true;
+        stopRingtone();
         $("call-state").textContent = "Connected";
       } else if (st === "disconnected" || st === "failed") {
         $("call-state").textContent = "Reconnecting…";
@@ -1693,6 +2026,7 @@
       else if (incomingCall) {
         // Ring expired / was answered elsewhere: clear the ringing overlay.
         incomingCall = null; incomingShownId = null;
+        stopRingtone();
         $("call-overlay").classList.add("hidden");
       }
     });
@@ -1708,11 +2042,13 @@
     $("call-state").textContent = call.kind === "video" ? "Incoming video call…" : "Incoming voice call…";
     $("call-accept").classList.remove("hidden"); $("call-decline").classList.remove("hidden"); $("call-end").classList.add("hidden");
     $("call-remote-video").classList.add("hidden"); $("call-local-video").classList.add("hidden");
+    startRingtone();
   }
   function answerCall(call) {
     var kind = call.kind || "audio";
     var peerName = call.callerName || "Incoming call";
     incomingCall = null; incomingShownId = null;
+    stopRingtone();
     var overlay = $("call-overlay"); overlay.classList.remove("hidden");
     $("call-avatar").textContent = initials(peerName);
     $("call-name").textContent = peerName;
@@ -1762,6 +2098,7 @@
     $("call-avatar").textContent = initials(peerName);
     $("call-name").textContent = peerName;
     $("call-state").textContent = kind === "video" ? "Video calling…" : "Calling…";
+    startRingtone();
     $("call-accept").classList.add("hidden"); $("call-decline").classList.add("hidden"); $("call-end").classList.remove("hidden");
     setCallShareVisible(kind === "video");
     $("call-remote-video").classList.add("hidden"); $("call-local-video").classList.add("hidden");
@@ -1834,9 +2171,10 @@
     }
     var lv = $("call-local-video");
     if (lv && localStream) lv.srcObject = localStream;
-    var b = $("call-share"); if (b) b.textContent = "🖥️ Share screen";
+    var b = $("call-share"); if (b) b.innerHTML = svgIcon("monitor") + " Share screen";
   }
   function endCall(missed) {
+    stopRingtone();
     if (callTimer) clearInterval(callTimer); callTimer = null;
     if (signalTimer) clearInterval(signalTimer); signalTimer = null;
     if (screenStream) stopScreenShare(true);
@@ -1910,12 +2248,15 @@
     $("status-viewer-name").textContent = s.name || s.username || "?";
     $("status-viewer-time").textContent = fmtTime(s.createdAt || s.at);
     $("status-viewer").classList.remove("hidden");
+    pushOverlayState();
   }
   function closeStatusViewer() {
+    if ($("status-viewer").classList.contains("hidden")) return;
     var v = $("status-viewer-body").querySelector("video");
     if (v) { try { v.pause(); } catch (e) {} }
     $("status-viewer").classList.add("hidden");
     $("status-viewer-body").innerHTML = "";
+    consumeOverlayState();
   }
   // Post a status (photo / video / text) — 24h expiry is server-side.
   function postStatus() {
@@ -2311,9 +2652,9 @@
     items.slice(0, 12).forEach(function (m) {
       var cell = document.createElement("div");
       cell.className = "pm-cell";
-      if (m.mediaType === "video") { cell.innerHTML = '<span class="pm-play">▶</span>'; cell.addEventListener("click", function () { openMediaViewer(m.mediaUrl, "video", m.body || ""); }); }
+      if (m.mediaType === "video") { cell.innerHTML = '<span class="pm-play">' + svgIcon("play") + '</span>'; cell.addEventListener("click", function () { openMediaViewer(m.mediaUrl, "video", m.body || ""); }); }
       else if (m.mediaUrl) { cell.innerHTML = '<img src="' + esc(m.mediaUrl) + '" alt="" />'; cell.addEventListener("click", function () { openMediaViewer(m.mediaUrl, "image", m.body || ""); }); }
-      else { cell.textContent = "🔗"; cell.addEventListener("click", function () { openLinkViewer(firstUrl(m.body || "")); }); }
+      else { cell.innerHTML = svgIcon("link"); cell.addEventListener("click", function () { openLinkViewer(firstUrl(m.body || "")); }); }
       grid.appendChild(cell);
     });
     var bytes = (state.threadMessages || []).reduce(function (a, m) { return a + (Number(m.mediaSize) || 0); }, 0);
@@ -2325,7 +2666,7 @@
     var members = c.members || [];
     $("gp-members-count").textContent = members.length + " members";
     var add = document.createElement("div"); add.className = "member-row";
-    add.innerHTML = '<div class="avatar" style="background:var(--wa-green);color:#fff">＋</div><strong>Add members</strong>';
+    add.innerHTML = '<div class="avatar" style="background:var(--wa-green);color:#fff">' + svgIcon("plus") + '</div><strong>Add members</strong>';
     add.addEventListener("click", function () { showSheet($("add-members-sheet")); });
     list.appendChild(add);
     members.forEach(function (m) {
@@ -2648,10 +2989,20 @@
     $("tone-msg").value = t.msg || "Default";
     $("tone-group").value = t.group || "Default";
     $("tone-call").value = t.call || "Default";
+    var ns = lsGet("notifSounds");
+    var snd = $("tone-sounds"); if (snd) snd.checked = ns.enabled !== false;
+    var vib = $("tone-vibrate"); if (vib) vib.checked = ns.vibrate !== false;
     showSheet($("notifications-sheet"));
   }
   function saveTones() {
     lsSet("tones", { msg: $("tone-msg").value, group: $("tone-group").value, call: $("tone-call").value });
+    var ns = lsGet("notifSounds");
+    var snd = $("tone-sounds"), vib = $("tone-vibrate");
+    lsSet("notifSounds", {
+      enabled: snd ? snd.checked : (ns.enabled !== false),
+      vibrate: vib ? vib.checked : (ns.vibrate !== false),
+      toneMsg: $("tone-msg").value, toneGroup: $("tone-group").value, toneCall: $("tone-call").value
+    });
   }
   function openLanguageSheet() {
     var lang = lsGet("lang").lang || "en";
@@ -2696,7 +3047,7 @@
     var list = $("broadcast-list"); list.innerHTML = "";
     getBroadcasts().forEach(function (b, i) {
       var row = document.createElement("div"); row.className = "member-row";
-      row.innerHTML = '<div class="avatar">📣</div><div><strong>' + esc(b.name) + "</strong><br /><span class='hint'>" + esc((b.usernames || []).join(", ")) + "</span></div>";
+      row.innerHTML = '<div class="avatar">' + svgIcon("megaphone") + '</div><div><strong>' + esc(b.name) + "</strong><br /><span class='hint'>" + esc((b.usernames || []).join(", ")) + "</span></div>";
       row.addEventListener("click", function () { document.querySelectorAll("#broadcast-list .member-row").forEach(function (r) { r.style.background = ""; }); row.style.background = "#e7ffdb"; row.dataset.bcIdx = String(i); });
       list.appendChild(row);
     });
@@ -2800,6 +3151,8 @@
     });
     $("fav-add-btn").addEventListener("click", openFavPicker);
     $("group-create-btn").addEventListener("click", openGroupSheet);
+    // AUDIT FIX (2026-12-02): the + filter chip had no binding at all (dead button).
+    var fag = $("filter-add-group"); if (fag) fag.addEventListener("click", openGroupSheet);
     // Hamburger drawer (top-left, green) — tap outside or hamburger again closes.
     $("btn-hamburger").addEventListener("click", toggleDrawer);
     $("drawer-close").addEventListener("click", closeDrawer);
@@ -2828,13 +3181,22 @@
         sendLong = false;
         sendTimer = setTimeout(function () { sendLong = true; showSheet($("send-menu")); }, 550);
       });
-      ["pointerup", "pointerleave", "pointercancel"].forEach(function (ev) { sb.addEventListener(ev, function () { clearTimeout(sendTimer); }); });
+      // BUG 3 FIX (2026-12-02): the latch was NEVER reset — after any
+      // long-press (or a slow tap past 550ms), every later tap was silently
+      // dropped. Reset it right after the click event fires (setTimeout 0
+      // runs after click, so the long-press click stays suppressed while
+      // later taps work again).
+      ["pointerup", "pointerleave", "pointercancel"].forEach(function (ev) { sb.addEventListener(ev, function () { clearTimeout(sendTimer); setTimeout(function () { sendLong = false; }, 0); }); });
       sb.addEventListener("click", function () { if (!sendLong) sendText(); });
     })();
     document.querySelectorAll("#send-menu [data-send-act]").forEach(function (b) {
       b.addEventListener("click", function () {
         var act = b.dataset.sendAct;
         hideSheets();
+        // The long-press that opened this menu set the send latch; picking
+        // an option ends the gesture — release the latch so the next tap
+        // on Send works even on click-only delivery paths.
+        try { $("btn-send").dispatchEvent(new PointerEvent("pointerup", { bubbles: true })); } catch (e) {}
         if (act === "schedule") {
           $("schedule-text-preview").textContent = "“" + ($("composer-input").value.trim() || "(empty message)") + "”";
           showSheet($("schedule-sheet"));
@@ -3161,9 +3523,15 @@
     $("tone-msg").addEventListener("change", saveTones);
     $("tone-group").addEventListener("change", saveTones);
     $("tone-call").addEventListener("change", saveTones);
+    var ts = $("tone-sounds"); if (ts) ts.addEventListener("change", saveTones);
+    var tv = $("tone-vibrate"); if (tv) tv.addEventListener("change", saveTones);
     $("lang-en").addEventListener("click", function () { setLang("en"); });
     $("lang-hinglish").addEventListener("click", function () { setLang("hinglish"); });
     $("help-close").addEventListener("click", hideSheets);
+    // Fix pack 2026-12-02: arm every sheet (X / backdrop / swipe-down / back)
+    // and swap all emoji UI icons for WhatsApp-style outline SVGs.
+    armSheets();
+    iconizeUI();
     $("bc-create").addEventListener("click", createBroadcast);
     $("bc-send").addEventListener("click", sendBroadcast);
     // Call screen share

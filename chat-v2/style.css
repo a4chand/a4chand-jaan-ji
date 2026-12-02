@@ -207,17 +207,17 @@ body {
 .file-meta .f-size { font-size: 12px; color: var(--muted); }
 
 /* Composer — white pill + green round mic/send (48px), WA sizing */
-.composer { flex: 0 0 auto; background: var(--bg); padding: 6px 8px calc(8px + var(--safe-b)); }
-.composer-row { display: flex; align-items: flex-end; gap: 8px; }
-.composer-pill { flex: 1; display: flex; align-items: center; gap: 2px; background: var(--bg); border: 1px solid var(--border); border-radius: 24px; padding: 2px 4px; min-height: 44px; box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+.composer { flex: 0 0 auto; width: 100%; overflow: hidden; background: var(--bg); padding: 6px 8px calc(8px + var(--safe-b)); }
+.composer-row { display: flex; align-items: flex-end; gap: 8px; width: 100%; min-width: 0; }
+.composer-pill { flex: 1 1 0; min-width: 0; display: flex; align-items: center; gap: 2px; background: var(--bg); border: 1px solid var(--border); border-radius: 24px; padding: 2px 4px; min-height: 44px; box-shadow: 0 1px 2px rgba(0,0,0,.08); }
 .composer-pill .icon-btn { font-size: 22px; color: var(--muted); padding: 6px; }
-.composer-row input { flex: 1; background: none; border: none; color: var(--text); padding: 10px 6px; font-size: 16px; outline: none; min-width: 0; }
-.morph-btn { width: 48px; height: 48px; border-radius: 50%; border: none; background: var(--wa-green); color: #fff; font-size: 22px; cursor: pointer; flex: 0 0 auto; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 6px rgba(0,0,0,.25); position: relative; }
+.composer-row input { flex: 1 1 0; width: 0; background: none; border: none; color: var(--text); padding: 10px 6px; font-size: 16px; outline: none; min-width: 0; }
+.morph-btn { width: 48px; height: 48px; border-radius: 50%; border: none; background: var(--wa-green); color: #fff; font-size: 22px; cursor: pointer; flex: 0 0 48px; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 6px rgba(0,0,0,.25); position: relative; }
 .morph-btn:active { background: var(--wa-teal); }
 .morph-btn .vo-badge { position: absolute; top: -2px; right: -2px; background: var(--wa-dark); color: #fff; font-size: 10px; font-weight: 800; border-radius: 8px; padding: 1px 5px; }
 .morph-btn.holding { background: var(--red); transform: scale(1.08); }
 /* Reply preview above the composer (quoted name + text + X) */
-.reply-preview { display: flex; gap: 8px; align-items: center; background: var(--bg2); border-left: 3px solid var(--wa-teal); border-radius: 8px; padding: 8px 10px; margin-bottom: 6px; }
+.reply-preview { display: flex; gap: 8px; align-items: center; background: var(--bg2); border-left: 3px solid var(--wa-teal); border-radius: 8px; padding: 8px 10px; margin-bottom: 6px; max-width: 100%; min-width: 0; }
 .reply-preview .rp-body { flex: 1; min-width: 0; }
 .reply-preview .rp-name { font-size: 13px; font-weight: 700; color: var(--wa-teal); display: block; }
 .reply-preview .rp-text { font-size: 13px; color: var(--muted); display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -430,3 +430,51 @@ body.dark input,body.dark textarea,body.dark select{background:#202c33;color:#e9
 .mv-top{display:flex;align-items:center;gap:8px;padding:10px;color:#fff;background:rgba(0,0,0,.6)}
 .status-viewer-cap{color:#fff;text-align:center;padding:8px 16px;font-size:15px}
 .msg{font-size:var(--msg-size,16px)}
+
+/* ---- Fix pack 2026-12-02: composer fit, outline SVG icons, sheets, smooth motion ---- */
+/* WhatsApp-style outline SVG icons (currentColor, 24px grid) */
+.ic { width: 22px; height: 22px; flex: 0 0 auto; vertical-align: middle; }
+.icon-btn .ic { width: 24px; height: 24px; }
+.tab-ico .ic { width: 24px; height: 24px; }
+.sc-ico .ic { width: 24px; height: 24px; }
+.pa-ico .ic { width: 22px; height: 22px; }
+.pr-ico .ic { width: 22px; height: 22px; }
+.mag .ic { width: 18px; height: 18px; }
+.hamburger .ic { width: 26px; height: 26px; }
+.fab .ic { width: 28px; height: 28px; }
+.menu-item .ic { width: 20px; height: 20px; margin-right: 10px; vertical-align: -4px; }
+.attach-grid .ic { width: 26px; height: 26px; }
+.dp-cam .ic { width: 22px; height: 22px; }
+.call-back-btn .ic { width: 22px; height: 22px; }
+.voice-play .ic, .play-badge .ic, .pm-play .ic { width: 18px; height: 18px; }
+.msg-dl-btn .ic { width: 14px; height: 14px; vertical-align: -2px; margin-right: 2px; }
+.msg-star .ic { width: 12px; height: 12px; }
+.fav .ic { width: 13px; height: 13px; vertical-align: -1px; }
+.view-once .ic { width: 15px; height: 15px; vertical-align: -2px; }
+.notify-explain .ic { width: 14px; height: 14px; vertical-align: -2px; }
+/* Sheet backdrop (tap outside to close) + sheet X button */
+.sheet-backdrop { position: fixed; inset: 0; z-index: 49; background: rgba(0,0,0,.35); animation: fadeIn .2s ease-out; }
+.sheet-x { position: absolute; top: 10px; right: 10px; z-index: 3; width: 32px; height: 32px; border-radius: 50%; border: none; background: var(--panel); color: var(--muted); cursor: pointer; display: flex; align-items: center; justify-content: center; }
+.sheet-x .ic { width: 18px; height: 18px; }
+.sheet-title .sheet-x { position: static; margin-left: auto; flex: 0 0 auto; }
+.sheet.has-x { padding-top: 44px; }
+.sheet.dragging { transition: none !important; animation: none !important; }
+/* Smooth motion everywhere: soft ease-out, no jank */
+@keyframes fadeIn { from { opacity: 0; } }
+@keyframes viewIn { from { opacity: 0; transform: translateY(8px); } }
+@keyframes sheetUp { from { opacity: .7; transform: translateY(28px); } }
+@keyframes popIn { from { opacity: 0; transform: scale(.96); } }
+@keyframes msgPop { from { opacity: 0; transform: translateY(5px) scale(.98); } }
+.view.active { animation: viewIn .22s ease-out; }
+.sheet:not(.hidden) { animation: sheetUp .25s cubic-bezier(.22,1,.36,1); }
+.sheet { transition: transform .22s cubic-bezier(.22,1,.36,1); }
+.modal:not(.hidden) .modal-card { animation: popIn .2s ease-out; }
+.msg.msg-pop { animation: msgPop .22s ease-out; }
+.msg { transition: transform .18s ease-out; }
+.msg.swiping { transition: none; }
+.thread-body { position: relative; }
+.swipe-hint { position: absolute; z-index: 5; width: 38px; height: 38px; border-radius: 50%; background: var(--wa-green); color: #fff; display: flex; align-items: center; justify-content: center; box-shadow: 0 2px 8px rgba(0,0,0,.3); pointer-events: none; }
+.swipe-hint .ic { width: 20px; height: 20px; }
+.thread-body, .view { scroll-behavior: smooth; }
+button, .icon-btn, .chip, .tab, .chat-row, .profile-row { transition: background-color .15s ease, transform .12s ease; }
+.icon-btn:active, .tab:active { transform: scale(.94); }
