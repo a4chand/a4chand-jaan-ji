@@ -250,15 +250,21 @@ try { var __dark = true; for (var __i = 0; __i < localStorage.length; __i++) { v
             </div>
             <button id="reply-preview-cancel" class="rp-cancel" type="button" aria-label="Cancel reply">✕</button>
           </div>
-          <!-- Voice recording bar: visible while recording, live seconds. -->
+          <!-- Voice recording bar (WhatsApp-style): live timer + live waveform
+               on the top row, trash / Pause-Resume / green send on the bottom. -->
           <div id="voice-rec-bar" class="voice-rec-bar hidden">
-            <span class="rec-dot" aria-hidden="true"></span>
-            <span class="rec-label">Recording</span>
-            <span id="voice-rec-time" class="rec-time">0:00</span>
-            <span id="voice-rec-status" class="rec-status"></span>
-            <button id="voice-rec-lock" class="btn-ghost" type="button" title="Lock recording">🔒 Lock</button>
-            <button id="voice-rec-cancel" class="btn-ghost" type="button">Cancel</button>
-            <button id="voice-rec-stop" class="btn-primary" type="button">Stop &amp; send</button>
+            <div class="vr-row1">
+              <span class="rec-dot" aria-hidden="true"></span>
+              <span id="voice-rec-time" class="rec-time">0:00</span>
+              <canvas id="voice-rec-wave" class="vr-wave" width="320" height="36" aria-hidden="true"></canvas>
+              <span id="voice-rec-status" class="rec-status hidden"></span>
+              <button id="voice-rec-vo" class="vr-vo" type="button" aria-label="Send as view once">1</button>
+            </div>
+            <div class="vr-row2">
+              <button id="voice-rec-cancel" class="vr-trash" type="button" aria-label="Delete recording">🗑️</button>
+              <button id="voice-rec-pause" class="vr-pause" type="button"><span id="voice-rec-pause-ico">⏸</span> <span id="voice-rec-pause-label">Pause</span></button>
+              <button id="voice-rec-stop" class="vr-send" type="button" aria-label="Send voice message">➤</button>
+            </div>
           </div>
           <div class="composer-row">
             <div class="composer-pill">
@@ -667,6 +673,7 @@ try { var __dark = true; for (var __i = 0; __i < localStorage.length; __i++) { v
     <button type="button" data-react="👍" aria-label="Like">👍</button>
   </div>
   <button class="menu-item" data-msg-act="reply" type="button">↩️ Reply</button>
+  <button class="menu-item" data-msg-act="download" type="button">⬇️ Download</button>
   <button class="menu-item" data-msg-act="edit" type="button">✏️ Edit</button>
   <button class="menu-item" data-msg-act="delete-me" type="button">🗑️ Delete for me</button>
   <button class="menu-item" data-msg-act="delete-all" type="button">🗑️ Delete for everyone</button>

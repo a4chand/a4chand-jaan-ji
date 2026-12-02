@@ -806,12 +806,7 @@
         lastTick = '<span class="prev-ticks ' + (st === "read" ? "read" : st === "delivered" ? "delivered" : "sent") + '">' + (st === "sent" ? "✓" : "✓✓") + "</span>";
       }
       var prevText = last ? (last.body || "") : (c.lastPreview || "");
-      if (last && (last.mediaType === "image" || last.mediaType === "photo" || last.mediaType === "video")) {
-        // FILENAME FIX: a photo/video preview is its caption, or just
-        // "Photo"/"Video" — never the file name (old messages stored it).
-        var capPrev = captionTextOf(last);
-        prevText = capPrev || (last.mediaType === "video" ? "Video" : "Photo");
-      } else if (last && last.mediaType && last.mediaType !== "text" && !prevText) prevText = last.mediaType === "audio" || last.mediaType === "voice" ? "Voice message" : "Document";
+      if (last && last.mediaType && last.mediaType !== "text" && !prevText) prevText = last.mediaType === "image" ? "Photo" : last.mediaType === "video" ? "Video" : last.mediaType === "audio" || last.mediaType === "voice" ? "Voice message" : "Document";
       var prevHtml = lt
         ? '<span class="typing-prev">' + esc(lt.name || "Someone") + (lt.state === "recording" ? " is recording voice…" : " is typing…") + "</span>"
         : "<span>" + lastTick + esc(prevText) + "</span>";
@@ -1153,17 +1148,8 @@
     var b = (m.body || "").trim();
     if (!b) return "";
     try { var fn = decodeURIComponent(String(m.mediaUrl || "").split("/").pop() || ""); if (fn && b === fn) return ""; } catch (e) {}
-    // FILENAME FIX (2026-12-02): the server renames uploads, so the mediaUrl
-    // tail is NOT the original file name (e.g. body "video-1796234982391.mp4"
-    // vs a server id in the URL) — the old check above missed it. A body that
-    // is exactly one file name with a photo/video extension is never a real
-    // caption on a photo/video message, so it shows as NO caption at all.
-    if (/^[^\s\/]+\.(jpe?g|png|gif|webp|heic|heif|bmp|mp4|mov|webm|mkv|avi|3gp)$/i.test(b)) return "";
-    if (m.fileName && b === String(m.fileName)) return "";
-    if (m.mediaName && b === String(m.mediaName)) return "";
     return b;
   }
-
   function fileExt(name) { var parts = String(name || "").split("."); var ext = parts.length > 1 ? parts.pop() : ""; return ext.length > 0 && ext.length <= 5 ? ext.toUpperCase() : "FILE"; }
   function fileCardHtml(m) {
     var name = fileNameOf(m);
@@ -1181,6 +1167,40 @@
     if (viewedOnceText(String(m.id))) return '<span class="view-once">' + svgIcon("eye") + " View once message — already viewed</span>";
     return '<span class="view-once" data-vo-text="' + esc(String(m.id)) + '" style="cursor:pointer">' + svgIcon("eye") + " View once message — tap to view</span>";
   }
+  // ---------- WhatsApp-style voice messages (VOICE-BLOCK-START) ----------
+  // Voice bubble: speed pill (1x/1.5x/2x) + play/pause + waveform bars
+  // (played bars change colour, dot rides the playhead) + duration below.
+  // Incoming bubbles carry the sender's DP at the right end with a small
+  // mic badge, like WhatsApp. View-once voice: one listen, then "opened".
+  function voVoiceOpened(id) { try { return !!lsGet("vovoice")[String(id)]; } catch (e) { return false; } }
+  function markVoVoiceOpened(id) { var v = lsGet("vovoice"); v[String(id)] = true; lsSet("vovoice", v); }
+  function voiceWaveBars(seedStr, n) {
+    var h = 7; for (var i = 0; i < seedStr.length; i++) h = (h * 31 + seedStr.charCodeAt(i)) % 9973;
+    var bars = [];
+    for (var j = 0; j < n; j++) { h = (h * 1103515245 + 12345) % 2147483648; bars.push(0.25 + ((h % 100) / 100) * 0.75); }
+    return bars;
+  }
+  function voicePlayerHtml(m, audioUrl, mine, isVO, c) {
+    var bars = voiceWaveBars(String(m.id || "") + "|" + String(m.createdAt || ""), 32);
+    var barsHtml = "";
+    for (var i = 0; i < bars.length; i++) barsHtml += '<i class="vw-bar" style="height:' + Math.round(bars[i] * 100) + '%"></i>';
+    var dpHtml = "";
+    if (!mine) {
+      var sender = null;
+      if (isGroupConv(c)) { var mm = (c.members || []).filter(function (x) { return String(x.id) === String(m.senderId); }); sender = mm[0] || null; }
+      var dpUrl = (sender && sender.dpUrl) || (!isGroupConv(c) && peerOf(c) && peerOf(c).dpUrl) || "";
+      dpHtml = '<span class="voice-dp">' + (dpUrl ? '<img src="' + esc(dpUrl) + '" alt="" />' : esc(initials(m.senderName || "?"))) + '<span class="voice-dp-mic">' + svgIcon("mic") + '</span></span>';
+    }
+    return '<div class="voice-player' + (isVO ? " vo" : "") + '">' +
+      '<button class="voice-speed" type="button" aria-label="Playback speed">1×</button>' +
+      '<button class="voice-play" type="button" aria-label="Play voice message">' + svgIcon("play") + '</button>' +
+      '<div class="voice-wave">' + barsHtml + '<span class="voice-dot"></span></div>' +
+      (isVO ? '<span class="voice-vo-badge" title="View once">1</span>' : "") +
+      dpHtml + '</div>' +
+      '<div class="voice-meta"><span class="voice-time">' + esc(fmtDur(m.durationSec || 0)) + '</span></div>' +
+      '<audio class="msg-media msg-audio" src="' + esc(audioUrl) + '" preload="metadata"></audio>';
+  }
+  // ---------- WhatsApp-style voice messages (VOICE-BLOCK-END) ----------
   // Group sender colours (one colour per member, WhatsApp-style).
   var SENDER_COLORS = ["#128c7e", "#7b1fa2", "#c2185b", "#1565c0", "#ef6c00", "#2e7d32", "#6a1b9a", "#00838f"];
   function senderColor(id) { var n = 0; String(id || "").split("").forEach(function (ch) { n = (n * 31 + ch.charCodeAt(0)) % 997; }); return SENDER_COLORS[n % SENDER_COLORS.length]; }
@@ -1230,13 +1250,15 @@
     else if (mt === "audio" || mt === "voice") {
       var audioUrl = m.mediaUrl || "";
       if (audioUrl && /\.webm$/i.test(audioUrl)) audioUrl += "?audio=1";
-      inner = m.mediaUrl
-        ? '<div class="voice-player"><button class="voice-play" type="button" aria-label="Play voice message">' + svgIcon("play") + '</button>' +
-          '<div class="voice-track"><div class="voice-fill"></div></div>' +
-          '<span class="voice-time">' + esc(fmtDur(0) + " / " + fmtDur(m.durationSec || 0)) + "</span></div>" +
-          '<audio class="msg-media msg-audio" src="' + esc(audioUrl) + '" preload="metadata"></audio>' +
-          '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "Save") + "</div>"
-        : "Voice message";
+      if (m.viewOnce) {
+        // View-once voice: the sender sees a placeholder (like view-once
+        // text); the receiver gets ONE listen, then it shows as opened.
+        if (mine) inner = '<span class="view-once">' + svgIcon("eye") + " View once message</span>";
+        else if (voVoiceOpened(String(m.id)) || m.viewedOnce) inner = '<span class="view-once">' + svgIcon("eye") + " Voice message opened</span>";
+        else inner = m.mediaUrl ? voicePlayerHtml(m, audioUrl, mine, true, c) : "Voice message";
+      } else {
+        inner = m.mediaUrl ? voicePlayerHtml(m, audioUrl, mine, false, c) : "Voice message";
+      }
       if (m.durationSec && !m.mediaUrl) inner += " (" + m.durationSec + "s)";
     }
     else if (mt === "document") {
@@ -1472,33 +1494,55 @@
       });
     });
     var mt = m.mediaType || "text";
-    // --- voice player ---
+    // --- voice player (WhatsApp-style waveform) ---
     var audio = node.querySelector("audio.msg-audio");
     if (audio) {
       var playBtn = node.querySelector(".voice-play");
-      var fill = node.querySelector(".voice-fill");
-      var track = node.querySelector(".voice-track");
+      var waveEl = node.querySelector(".voice-wave");
+      var bars = waveEl ? waveEl.querySelectorAll(".vw-bar") : [];
+      var dotEl = node.querySelector(".voice-dot");
       var timeEl = node.querySelector(".voice-time");
+      var speedBtn = node.querySelector(".voice-speed");
+      var rates = [1, 1.5, 2], rateIdx = 0;
       var fmtVoiceTime = function () {
         var cur = audio.currentTime || 0;
         var tot = (audio.duration && isFinite(audio.duration)) ? audio.duration : (m.durationSec || 0);
-        if (timeEl) timeEl.textContent = fmtDur(cur) + " / " + fmtDur(tot);
-        if (fill && tot > 0) fill.style.width = Math.min(100, (cur / tot) * 100) + "%";
+        // WhatsApp shows the elapsed time while playing, the total when idle.
+        if (timeEl) timeEl.textContent = fmtDur(audio.paused ? (cur > 0 && cur < tot ? cur : tot) : cur);
+        var frac = tot > 0 ? Math.max(0, Math.min(1, cur / tot)) : 0;
+        for (var bi = 0; bi < bars.length; bi++) bars[bi].classList.toggle("played", (bi + 1) / bars.length <= frac);
+        if (dotEl) dotEl.style.left = (frac * 100) + "%";
+      };
+      var pauseOthers = function () {
+        document.querySelectorAll("#thread-body audio.msg-audio").forEach(function (a) { if (a !== audio && !a.paused) a.pause(); });
+        document.querySelectorAll("#thread-body .voice-play").forEach(function (b) { if (b !== playBtn) b.innerHTML = svgIcon("play"); });
       };
       audio.addEventListener("loadedmetadata", fmtVoiceTime);
       audio.addEventListener("timeupdate", fmtVoiceTime);
-      audio.addEventListener("ended", function () { if (playBtn) playBtn.innerHTML = svgIcon("play"); });
+      audio.addEventListener("ended", function () {
+        if (playBtn) playBtn.innerHTML = svgIcon("play");
+        fmtVoiceTime();
+        // View-once voice: one listen only — after it ends it is opened.
+        if (m.viewOnce) { markVoVoiceOpened(String(m.id)); renderThread(state.openConv); }
+      });
       if (playBtn) playBtn.addEventListener("click", function (ev) {
         ev.stopPropagation();
-        if (audio.paused) { var p = audio.play(); if (p && p.catch) p.catch(function () {}); playBtn.innerHTML = svgIcon("pause"); }
+        if (audio.paused) { pauseOthers(); var p = audio.play(); if (p && p.catch) p.catch(function () {}); playBtn.innerHTML = svgIcon("pause"); }
         else { audio.pause(); playBtn.innerHTML = svgIcon("play"); }
       });
-      if (track) track.addEventListener("click", function (ev) {
+      if (speedBtn) speedBtn.addEventListener("click", function (ev) {
         ev.stopPropagation();
-        var r = track.getBoundingClientRect();
+        rateIdx = (rateIdx + 1) % rates.length;
+        audio.playbackRate = rates[rateIdx];
+        speedBtn.textContent = (rates[rateIdx] === 1 ? "1" : rates[rateIdx]) + "×";
+      });
+      if (waveEl) waveEl.addEventListener("click", function (ev) {
+        ev.stopPropagation();
+        var r = waveEl.getBoundingClientRect();
         var tot = (audio.duration && isFinite(audio.duration)) ? audio.duration : (m.durationSec || 0);
         if (tot > 0) { audio.currentTime = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) * tot; fmtVoiceTime(); }
       });
+      fmtVoiceTime();
     }
     // --- download buttons (photo / video / voice): fetch WITH progress in
     // MB, save a copy to the device, and swap the placeholder for the
@@ -1747,6 +1791,8 @@
     msgMenuTarget = { conv: c, msg: m, mine: mine };
     var editBtn = document.querySelector('#msg-menu [data-msg-act="edit"]');
     if (editBtn) editBtn.classList.toggle("hidden", !mine);
+    var dlBtn = document.querySelector('#msg-menu [data-msg-act="download"]');
+    if (dlBtn) dlBtn.classList.toggle("hidden", !m.mediaUrl);
     showSheet($("msg-menu"));
   }
   function handleMsgAction(act) {
@@ -1755,13 +1801,17 @@
     var c = msgMenuTarget.conv, m = msgMenuTarget.msg;
     if (act === "close") return;
     if (act === "reply") { clearSelection(); setReply(m); return; }
+    if (act === "download") {
+      if (m.mediaUrl) downloadWithProgress(m.mediaUrl, function () {}).then(function (blob) { if (blob) triggerBlobDownload(blob, fileNameOf(m) || "media"); });
+      return;
+    }
     if (act === "delete-me") {
       apiPost("/api/chat-v2/messages/" + encodeURIComponent(m.id) + "/delete", { mode: "for-me" }).then(function () { clearSelection(); fetchThread(c); });
     } else if (act === "delete-all") {
       apiPost("/api/chat-v2/messages/" + encodeURIComponent(m.id) + "/delete", { mode: "for-everyone" }).then(function () { clearSelection(); fetchThread(c); });
     } else if (act === "edit") {
       if (m.createdAt && Date.now() - new Date(m.createdAt).getTime() > 15 * 60 * 1000) { showModal("Edit message", "<p>Messages can only be edited within 15 minutes.</p>", "OK"); return; }
-      showModal("Edit message", '<input id="edit-text" type="text" value="' + esc((m.mediaType === "image" || m.mediaType === "photo" || m.mediaType === "video") ? captionTextOf(m) : (m.body || "")) + '" />', "Save", function () {
+      showModal("Edit message", '<input id="edit-text" type="text" value="' + esc(m.body || "") + '" />', "Save", function () {
         var v = $("edit-text").value.trim(); if (!v) return;
         apiPatch("/api/chat-v2/messages/" + encodeURIComponent(m.id), { body: v }).then(function () { fetchThread(c); });
       });
@@ -2631,7 +2681,7 @@
           var rt = opts.replyTo || (replyTarget ? replyTarget.id : null);
           if (idx === 1) clearReply();
           sendMessage(c, {
-            body: (idx === 1) ? caption : "",  // FILENAME FIX (2026-12-02): never store the file name as the body — no caption means NO text at all
+            body: (idx === 1 && caption) ? caption : f.name,
             mediaType: isVideo ? "video" : "image",
             mediaUrl: up.url,
             mediaSize: up.size || f.size,
@@ -3512,14 +3562,94 @@
     }
     return "";
   }
-  // The old build hid recording behind a generic modal with no timer at
-  // all — the user could not see that anything was recording. Now the
-  // composer shows a red recording bar with elapsed seconds (0:00, 0:01…),
-  // Stop & send, and Cancel. Upload shows its % in the same bar.
+  // WhatsApp-style voice recording: live timer + live waveform on the top
+  // row, trash / Pause-Resume / green send on the bottom row, and a "1"
+  // view-once toggle (a small toast confirms it). The composer row hides
+  // while recording so the bar sits at the very bottom, like WhatsApp.
+  // Pause uses MediaRecorder.pause()/resume(); the timer freezes with it.
   var voiceTimer = null, voiceStream = null, voiceCancelled = false, voiceLocked = false;
+  var voiceViewOnce = false, voicePaused = false, voiceElapsedBase = 0, voiceRecStart = 0;
+  var voiceAudioCtx = null, voiceAnalyser = null, voiceWaveSrc = null, voiceWaveRaf = null, voiceWaveLevels = [];
   function fmtRecSecs(ms) { var s = Math.floor(ms / 1000); return Math.floor(s / 60) + ":" + pad(s % 60); }
-  function showVoiceBar() { $("voice-rec-bar").classList.remove("hidden"); $("voice-rec-status").textContent = ""; }
-  function hideVoiceBar() { $("voice-rec-bar").classList.add("hidden"); if (voiceTimer) clearInterval(voiceTimer); voiceTimer = null; }
+  function voiceRecElapsedMs() { return voicePaused ? voiceElapsedBase : voiceElapsedBase + (Date.now() - voiceRecStart); }
+  // Small transient toast for ACTION feedback only (e.g. view-once set).
+  // Incoming messages deliberately still get NO in-app toast/banner.
+  function showMiniToast(text) {
+    var t = $("mini-toast");
+    if (!t) { t = document.createElement("div"); t.id = "mini-toast"; t.className = "mini-toast"; document.body.appendChild(t); }
+    t.textContent = text; t.classList.add("show");
+    clearTimeout(t._t); t._t = setTimeout(function () { t.classList.remove("show"); }, 1800);
+  }
+  function showVoiceBar() {
+    $("voice-rec-bar").classList.remove("hidden");
+    var comp = $("voice-rec-bar").closest(".composer"); if (comp) comp.classList.add("recording");
+    $("voice-rec-status").textContent = ""; $("voice-rec-status").classList.add("hidden");
+    var wv = $("voice-rec-wave"); if (wv) wv.classList.remove("hidden");
+    voiceViewOnce = false; voicePaused = false; voiceElapsedBase = 0; voiceWaveLevels = [];
+    var vo = $("voice-rec-vo"); if (vo) vo.classList.remove("on");
+    var pl = $("voice-rec-pause-label"); if (pl) pl.textContent = "Pause";
+    var pi = $("voice-rec-pause-ico"); if (pi) pi.textContent = "⏸";
+  }
+  function hideVoiceBar() {
+    $("voice-rec-bar").classList.add("hidden");
+    var comp = $("voice-rec-bar").closest(".composer"); if (comp) comp.classList.remove("recording");
+    if (voiceTimer) clearInterval(voiceTimer); voiceTimer = null;
+    voiceStopWave();
+  }
+  function voiceStopWave() {
+    if (voiceWaveRaf) cancelAnimationFrame(voiceWaveRaf); voiceWaveRaf = null;
+    try { if (voiceWaveSrc) voiceWaveSrc.disconnect(); } catch (e) {}
+    voiceWaveSrc = null; voiceAnalyser = null;
+  }
+  function voiceDrawWave() {
+    var cv = $("voice-rec-wave");
+    if (!cv || $("voice-rec-bar").classList.contains("hidden")) { voiceWaveRaf = null; return; }
+    var ctx = cv.getContext("2d"); if (!ctx) return;
+    var level = 0.25;
+    if (voiceAnalyser) {
+      var buf = new Uint8Array(voiceAnalyser.fftSize);
+      voiceAnalyser.getByteTimeDomainData(buf);
+      var sum = 0; for (var i = 0; i < buf.length; i++) { var d = (buf[i] - 128) / 128; sum += d * d; }
+      level = Math.min(1, Math.sqrt(sum / buf.length) * 4 + 0.12);
+    } else { level = 0.2 + Math.random() * 0.55; }
+    if (!voicePaused) { voiceWaveLevels.push(level); if (voiceWaveLevels.length > 48) voiceWaveLevels.shift(); }
+    var W = cv.width, H = cv.height;
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = document.body.classList.contains("dark") ? "#ffffff" : "#111b21";
+    var n = voiceWaveLevels.length, bw = 4, gap = 2;
+    for (var j = 0; j < n; j++) {
+      var h = Math.max(4, voiceWaveLevels[j] * H);
+      ctx.fillRect(W - (n - j) * (bw + gap), (H - h) / 2, bw, h);
+    }
+    voiceWaveRaf = requestAnimationFrame(voiceDrawWave);
+  }
+  function voiceStartWave(stream) {
+    try {
+      voiceAudioCtx = voiceAudioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      if (voiceAudioCtx.state === "suspended") voiceAudioCtx.resume();
+      voiceWaveSrc = voiceAudioCtx.createMediaStreamSource(stream);
+      voiceAnalyser = voiceAudioCtx.createAnalyser(); voiceAnalyser.fftSize = 512;
+      voiceWaveSrc.connect(voiceAnalyser);
+    } catch (e) { voiceAnalyser = null; }
+    voiceDrawWave();
+  }
+  function toggleVoicePause() {
+    if (!mediaRecorder) return;
+    try {
+      if (mediaRecorder.state === "recording") {
+        voiceElapsedBase = voiceElapsedBase + (Date.now() - voiceRecStart);
+        voicePaused = true;
+        mediaRecorder.pause();
+        var pl = $("voice-rec-pause-label"); if (pl) pl.textContent = "Resume";
+        var pi = $("voice-rec-pause-ico"); if (pi) pi.textContent = "🎙️";
+      } else if (mediaRecorder.state === "paused") {
+        mediaRecorder.resume();
+        voiceRecStart = Date.now(); voicePaused = false;
+        var pl2 = $("voice-rec-pause-label"); if (pl2) pl2.textContent = "Pause";
+        var pi2 = $("voice-rec-pause-ico"); if (pi2) pi2.textContent = "⏸";
+      }
+    } catch (e) {}
+  }
   function stopVoiceTracks() { if (voiceStream) { voiceStream.getTracks().forEach(function (t) { t.stop(); }); voiceStream = null; } }
   function toggleVoice() {
     var c = state.openConv;
@@ -3535,7 +3665,8 @@
       mediaRecorder.onstop = function () {
         stopVoiceTracks();
         $("btn-voice").classList.remove("recording");
-        var secs = Math.max(1, Math.round((Date.now() - voiceStart) / 1000));
+        var secs = Math.max(1, Math.round(voiceRecElapsedMs() / 1000));
+        var sendVO = voiceViewOnce; voiceViewOnce = false;
         var mime = (mediaRecorder && mediaRecorder.mimeType) || "audio/webm";
         mediaRecorder = null;
         if (voiceCancelled) { hideVoiceBar(); return; }
@@ -3548,7 +3679,8 @@
         var vext = mime.indexOf("audio/mp4") === 0 ? ".m4a" : (mime.indexOf("audio/webm") === 0 ? ".weba" : ".webm");
         var file = new File([blob], "voice-" + Date.now() + vext, { type: blob.type });
         if (file.size > CHATV2_MAX_UPLOAD) { hideVoiceBar(); showModal("Voice message", "<p>That recording is " + esc(fmtMB(file.size)) + " — over the 15 MB limit.</p>", "OK"); return; }
-        $("voice-rec-status").textContent = "Uploading… 0%";
+        var wvU = $("voice-rec-wave"); if (wvU) wvU.classList.add("hidden");
+        var stU = $("voice-rec-status"); stU.classList.remove("hidden"); stU.textContent = "Uploading… 0%";
         apiUpload(file, function (loaded, total) {
           $("voice-rec-status").textContent = total > 0
             ? "Uploading… " + fmtMB(loaded) + " / " + fmtMB(total) + " · " + Math.round((loaded / total) * 100) + "%"
@@ -3558,15 +3690,17 @@
           if (!up) { showModal("Voice message", "<p>Upload failed — " + esc(apiUploadLastError || "the voice message was not sent.") + "</p>", "OK"); return; }
           var rt3 = replyTarget ? replyTarget.id : null;
           clearReply();
-          sendMessage(c, { body: "", mediaType: "audio", mediaUrl: up.url, mediaSize: up.size || file.size, durationSec: secs, replyTo: rt3 || undefined });
+          sendMessage(c, { body: "", mediaType: "audio", mediaUrl: up.url, mediaSize: up.size || file.size, durationSec: secs, viewOnce: sendVO || undefined, replyTo: rt3 || undefined });
         });
       };
       mediaRecorder.start();
       $("btn-voice").classList.add("recording");
+      voiceRecStart = Date.now(); voiceElapsedBase = 0; voicePaused = false;
       showVoiceBar();
+      voiceStartWave(stream);
       publishTyping("recording"); // the other side sees "recording voice..."
       $("voice-rec-time").textContent = "0:00";
-      voiceTimer = setInterval(function () { $("voice-rec-time").textContent = fmtRecSecs(Date.now() - voiceStart); }, 250);
+      voiceTimer = setInterval(function () { $("voice-rec-time").textContent = fmtRecSecs(voiceRecElapsedMs()); }, 250);
     }).catch(function () { /* requestMedia already showed the settings sheet on denial */ });
   }
   function finishVoice(cancel) {
@@ -3686,8 +3820,8 @@
     items.slice(0, 12).forEach(function (m) {
       var cell = document.createElement("div");
       cell.className = "pm-cell";
-      if (m.mediaType === "video") { cell.innerHTML = '<span class="pm-play">' + svgIcon("play") + '</span>'; cell.addEventListener("click", function () { openMediaViewer(m.mediaUrl, "video", captionTextOf(m), fileNameOf(m), { sender: m.senderName || "Someone", when: m.createdAt, msg: m }); }); }
-      else if (m.mediaUrl) { cell.innerHTML = '<img src="' + esc(m.mediaUrl) + '" alt="" />'; cell.addEventListener("click", function () { openMediaViewer(m.mediaUrl, "image", captionTextOf(m), fileNameOf(m), { sender: m.senderName || "Someone", when: m.createdAt, msg: m }); }); }
+      if (m.mediaType === "video") { cell.innerHTML = '<span class="pm-play">' + svgIcon("play") + '</span>'; cell.addEventListener("click", function () { openMediaViewer(m.mediaUrl, "video", m.body || "", fileNameOf(m), { sender: m.senderName || "Someone", when: m.createdAt, msg: m }); }); }
+      else if (m.mediaUrl) { cell.innerHTML = '<img src="' + esc(m.mediaUrl) + '" alt="" />'; cell.addEventListener("click", function () { openMediaViewer(m.mediaUrl, "image", m.body || "", fileNameOf(m), { sender: m.senderName || "Someone", when: m.createdAt, msg: m }); }); }
       else { cell.innerHTML = svgIcon("link"); cell.addEventListener("click", function () { openLinkViewer(firstUrl(m.body || "")); }); }
       grid.appendChild(cell);
     });
@@ -3993,9 +4127,7 @@
   }
   function exportAllChats() {
     var lines = state.conversations.map(function (c) {
-      var lm = c.lastMessage, lp = "";
-      if (lm) { if (lm.mediaType === "image" || lm.mediaType === "photo" || lm.mediaType === "video") lp = captionTextOf(lm) || (lm.mediaType === "video" ? "Video" : "Photo"); else lp = lm.body || ""; }
-      return displayName(c) + " — " + lp + " (" + fmtDateTime(c.updatedAt || c.createdAt) + ")";
+      return displayName(c) + " — " + ((c.lastMessage && c.lastMessage.body) || c.lastMessage || "") + " (" + fmtDateTime(c.updatedAt || c.createdAt) + ")";
     });
     triggerBlobDownload(new Blob([lines.join("\n")], { type: "text/plain" }), "a4chand-chat-history.txt");
   }
@@ -4276,7 +4408,6 @@
       });
       bv.addEventListener("pointercancel", function () { clearTimeout(holdTimer); });
     })();
-    $("voice-rec-lock").addEventListener("click", function () { voiceLocked = true; $("voice-rec-status").textContent = "Locked — tap Stop & send when done."; });
     $("composer-input").addEventListener("keydown", function (e) {
       if (e.key === "Enter") {
         // WhatsApp-style: Enter = new line, never send. Send only via the
@@ -4309,6 +4440,12 @@
     })();
     $("voice-rec-stop").addEventListener("click", function () { voiceLocked = false; finishVoice(false); });
     $("voice-rec-cancel").addEventListener("click", function () { voiceLocked = false; finishVoice(true); });
+    $("voice-rec-pause").addEventListener("click", function () { toggleVoicePause(); });
+    $("voice-rec-vo").addEventListener("click", function () {
+      voiceViewOnce = !voiceViewOnce;
+      $("voice-rec-vo").classList.toggle("on", voiceViewOnce);
+      showMiniToast(voiceViewOnce ? "Voice message set to view once" : "View once off");
+    });
     $("media-send-btn").addEventListener("click", sendPendingMedia);
     document.querySelectorAll("#attach-sheet [data-attach]").forEach(function (b) { b.addEventListener("click", function () { handleAttach(b.dataset.attach); }); });
     document.querySelectorAll("#msg-menu [data-msg-act]").forEach(function (b) { b.addEventListener("click", function () { handleMsgAction(b.dataset.msgAct); }); });
@@ -4380,7 +4517,7 @@
         if (act === "save") viewerSave();
         else if (act === "forward") viewerForward();
         else if (act === "share") { if (navigator.share) navigator.share({ url: viewerState.src || "", title: viewerState.name || "Media" }).catch(function () {}); else copyText(viewerState.src || ""); }
-        else if (act === "info") showModal("Media info", "<p><strong>Type:</strong> " + esc(viewerState.kind === "video" ? "Video" : "Photo") + (viewerState.msg && viewerState.msg.mediaSize != null ? "<br /><strong>Size:</strong> " + esc(fmtMB(Number(viewerState.msg.mediaSize))) : "") + "<br /><strong>From:</strong> " + esc($("media-viewer-name").textContent || "") + "</p>", "OK");
+        else if (act === "info") showModal("Media info", "<p><strong>File:</strong> " + esc(viewerState.name || "Media") + "<br /><strong>Type:</strong> " + esc(viewerState.kind || "") + "<br /><strong>From:</strong> " + esc($("media-viewer-name").textContent || "") + "</p>", "OK");
       });
     });
     armMediaViewerGestures();
