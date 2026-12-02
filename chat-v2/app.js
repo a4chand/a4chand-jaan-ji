@@ -494,10 +494,72 @@
   // If the APK wrapper swallows back (closes the app instead of going
   // back in the WebView), the in-page back handling cannot run — X /
   // backdrop / swipe-down still close everything.
+  // BACK NAVIGATION (2026-12-02 fix): views (thread, profile, settings,
+  // own-profile, non-chats tab) push one history state each, exactly like
+  // overlays do. One back press = one step: overlay -> profile -> thread
+  // -> home; only a back press ON home leaves Chat V2 for the panel.
+  // The in-page "<" buttons do the same by consuming their own state, so
+  // both back paths behave identically. expectPop is a COUNTER (not a
+  // boolean) so unwinding several stale states at once (history.go(-n))
+  // still balances: one popstate per traversal.
   var openSheetEl = null;
-  var overlayDepth = 0, expectPop = false;
-  function pushOverlayState() { try { history.pushState({ a4cv2: 1 }, ""); overlayDepth++; } catch (e) {} }
-  function consumeOverlayState() { if (overlayDepth > 0) { overlayDepth--; expectPop = true; try { history.back(); } catch (e) { expectPop = false; } } }
+  var overlayDepth = 0, expectPop = 0;
+  var viewStack = []; // e.g. ["thread"], ["thread","profile"], ["settings","own-profile"], ["tab:updates"]
+  var pendingPush = null; // one deferred push: {overlay:true} or {view:kind}
+  function pushOverlayState() {
+    // A programmatic back is still in flight when expectPop > 0: its
+    // popstate has not landed yet. Pushing now would let that pending
+    // traversal eat the new entry — the UI would sit on a view whose
+    // history entry is already gone, and the NEXT back would jump out of
+    // Chat V2 entirely (this bit the settings page: menu sheet close +
+    // openSettingsPage in the same tap). So the push waits for the
+    // popstate, then lands (see the popstate handler below).
+    if (expectPop > 0) { pendingPush = { overlay: true }; return; }
+    try { history.pushState({ a4cv2: 1 }, ""); overlayDepth++; } catch (e) {}
+  }
+  function flushPendingPush() {
+    if (!pendingPush || expectPop > 0) return;
+    var p = pendingPush; pendingPush = null;
+    if (p.overlay) pushOverlayState();
+    else pushViewState(p.view);
+  }
+  function consumeOverlayState() { if (overlayDepth > 0) { overlayDepth--; expectPop++; try { history.back(); } catch (e) { expectPop--; } } }
+  function topView() { return viewStack.length ? viewStack[viewStack.length - 1] : null; }
+  function pushViewState(kind) {
+    if (topView() === kind) return;
+    if (expectPop > 0) { pendingPush = { view: kind }; return; }
+    try { history.pushState({ a4cv2: 1, view: kind }, ""); viewStack.push(kind); } catch (e) {}
+  }
+  function consumeViewState() { if (viewStack.length > 0) { viewStack.pop(); expectPop++; try { history.back(); } catch (e) { expectPop--; } } }
+  function unwindViewStates() {
+    // Drop every stacked view state in ONE traversal (history.go(-n)
+    // fires exactly one popstate). Used when the UI has already jumped
+    // home (notification tap, delete/block, thread-back) so the states
+    // underneath can never be reached again — without this the next
+    // system back would be a dead press.
+    var n = viewStack.length; if (n === 0) return; viewStack.length = 0; pendingPush = null;
+    expectPop++; try { history.go(-n); } catch (e) { expectPop--; }
+  }
+  function isHomeUI() {
+    return !state.openConv && !$("view-profile").classList.contains("active")
+      && !$("view-settings").classList.contains("active")
+      && !$("view-own-profile").classList.contains("active")
+      && state.tab === "chats";
+  }
+  function afterViewClose() { if (isHomeUI()) unwindViewStates(); }
+  function closeViewKind(kind) {
+    // One real system-back step: the state was already popped by the
+    // popstate event, so this only moves the UI — never consumes again.
+    if (kind === "profile") { closeProfile(); return; }
+    if (kind === "thread") { closeThread(); return; }
+    if (kind === "own-profile") { openSettingsPage(true); return; }
+    if (kind === "settings") {
+      var prev = topView();
+      if (prev && prev.indexOf("tab:") === 0) { switchTab(prev.slice(4)); return; }
+      switchTab("chats"); return;
+    }
+    if (kind && kind.indexOf("tab:") === 0) { switchTab("chats"); return; }
+  }
   function showSheetBackdrop() { var b = $("sheet-backdrop"); if (b) b.classList.remove("hidden"); }
   function hideSheetBackdrop() { var b = $("sheet-backdrop"); if (b) b.classList.add("hidden"); }
   function showSheet(el) { hideSheets(); if (el) { el.classList.remove("hidden"); openSheetEl = el; showSheetBackdrop(); pushOverlayState(); } }
@@ -519,9 +581,11 @@
     return false;
   }
   window.addEventListener("popstate", function () {
-    if (expectPop) { expectPop = false; return; }
-    if (overlayDepth > 0) overlayDepth--;
-    closeTopOverlay();
+    if (expectPop > 0) { expectPop--; flushPendingPush(); return; }
+    if (overlayDepth > 0) { overlayDepth--; closeTopOverlay(); return; }
+    if (viewStack.length > 0) { var kind = viewStack.pop(); closeViewKind(kind); return; }
+    // At home with nothing stacked: this back press leaves Chat V2 for
+    // the panel — nothing to close here.
   });
   document.addEventListener("keydown", function (ev) { if (ev.key === "Escape") closeTopOverlay(); });
   function showModal(title, bodyHtml, okLabel, onOk) {
@@ -726,6 +790,13 @@
     if (tab === "updates") renderUpdates();
     if (tab === "community") renderCommunity();
     updateFab();
+    // BACK NAVIGATION: a non-chats tab is one back step (back returns to
+    // the Chats tab); sibling tabs replace each other's step, they never
+    // stack. Returning to Chats unwinds any stale view states (see
+    // afterViewClose) so the next system back leaves Chat V2 for the panel.
+    if (tab === "chats") { afterViewClose(); }
+    else if (topView() && topView().indexOf("tab:") === 0) { viewStack[viewStack.length - 1] = "tab:" + tab; }
+    else { pushViewState("tab:" + tab); }
   }
   function switchView(id) {
     ["chats", "updates", "community", "calls"].forEach(function (v) { $("view-" + v).classList.remove("active"); });
@@ -866,6 +937,7 @@
   function openChat(c) {
     state.openConv = c;
     clearSelection();
+    pushViewState("thread"); // BACK NAVIGATION: opening a chat is one back step (back -> home)
     $("view-profile").classList.remove("active");
     switchView("view-thread");
     setHomeChrome(true); // inside a chat: NO home header at all — thread fills the screen
@@ -883,6 +955,15 @@
     markRead(c);
     startPresencePoll(c);
     startThreadPoll(c);
+  }
+  function closeThread() {
+    // BACK NAVIGATION: the thread-back "<" button and the system back
+    // press both land here. switchTab("chats") runs afterViewClose, which
+    // unwinds this thread's state (and any stale state beneath it) so the
+    // next back press leaves Chat V2 for the panel.
+    publishTyping("none"); clearTypingIndicator(); state.openConv = null; stopThreadPoll();
+    if (presenceTimer) { clearInterval(presenceTimer); presenceTimer = null; }
+    switchTab("chats"); renderChats();
   }
   function updatePresenceLine(c) {
     var p = peerOf(c); if (!p) { $("thread-presence").textContent = ""; return; }
@@ -3902,6 +3983,7 @@
     }
     $("view-thread").classList.remove("active");
     $("view-profile").classList.add("active");
+    pushViewState("profile"); // BACK NAVIGATION: profile is one back step (back -> thread)
   }
   function closeProfile() {
     $("view-profile").classList.remove("active");
@@ -4058,12 +4140,17 @@
     renderChats();
   }
   // ---------- Settings page ----------
-  function openSettingsPage() {
+  function openSettingsPage(fromOwnProfile) {
     hideSheets();
     document.querySelectorAll(".view").forEach(function (v) { v.classList.remove("active"); });
     $("view-settings").classList.add("active");
     $("tabs").classList.add("hidden");
     setHomeChrome(true);
+    // BACK NAVIGATION: settings is one back step (back -> home, or back
+    // -> the tab it was opened from). Coming back from own-profile only
+    // pops the own-profile state — the settings state underneath stays.
+    if (fromOwnProfile) { if (topView() === "own-profile") consumeViewState(); }
+    else pushViewState("settings");
     var av = $("own-avatar");
     av.innerHTML = (me && me.dpUrl) ? '<img src="' + esc(me.dpUrl) + '" alt="" />' : esc(initials(me && (me.name || me.username)));
     $("own-name").textContent = (me && (me.name || me.username)) || "?";
@@ -4274,6 +4361,7 @@
     $("view-own-profile").classList.add("active");
     $("tabs").classList.add("hidden");
     setHomeChrome(true);
+    pushViewState("own-profile"); // BACK NAVIGATION: own profile is one back step (back -> settings)
     renderOwnProfile();
   }
   function saveProfileFields(data, noteEl, cb) {
@@ -4347,7 +4435,7 @@
     $("contact-search-btn").addEventListener("click", searchUser);
     $("contact-search-input").addEventListener("keydown", function (e) { if (e.key === "Enter") searchUser(); });
     // Thread
-    $("thread-back").addEventListener("click", function () { publishTyping("none"); clearTypingIndicator(); state.openConv = null; stopThreadPoll(); if (presenceTimer) { clearInterval(presenceTimer); presenceTimer = null; } switchTab("chats"); renderChats(); });
+    $("thread-back").addEventListener("click", function () { closeThread(); });
     $("thread-peer").addEventListener("click", openProfile);
     $("thread-avatar").addEventListener("click", openProfile);
     // Send button: tap = send; long-press (550ms) = Schedule / View once.
@@ -4578,7 +4666,7 @@
     // FAB: new chat
     $("fab-new-chat").addEventListener("click", function () { switchTab("chats"); setTimeout(function () { $("contact-search-input").focus(); }, 50); });
     // Profile page
-    $("profile-back").addEventListener("click", closeProfile);
+    $("profile-back").addEventListener("click", function () { closeProfile(); if (topView() === "profile") consumeViewState(); afterViewClose(); });
     $("profile-menu").addEventListener("click", function () {
       var c = state.openConv; if (!c) return;
       if (isGroupConv(c)) showSheet($("group-menu-sheet"));
@@ -4683,7 +4771,7 @@
     document.querySelectorAll("#settings-list [data-set]").forEach(function (row) {
       row.addEventListener("click", function () { openSettingsRow(row.dataset.set); });
     });
-    $("ownp-back").addEventListener("click", openSettingsPage);
+    $("ownp-back").addEventListener("click", function () { openSettingsPage(true); });
     $("ownp-dp-btn").addEventListener("click", function () { $("ownp-dp-file").click(); });
     $("ownp-dp-file").addEventListener("change", function () {
       var f = $("ownp-dp-file").files && $("ownp-dp-file").files[0]; if (!f) return;
