@@ -809,6 +809,7 @@
   function goHome() {
     try { closeMediaViewer(); } catch (e) {}
     try { closeLinkViewer(); } catch (e) {}
+    try { closeVoPage(); } catch (e) {} // also clears FLAG_SECURE (voSetSecure(false))
     if (state.openConv) {
       try { publishTyping("none"); } catch (e) {}
       try { clearTypingIndicator(); } catch (e) {}
@@ -1347,6 +1348,13 @@
     if (mt === "voice" || mt === "audio") return voVoiceOpened(id);
     return voMediaViewed(id);
   }
+  // VO-SECURE: tell the APK wrapper to block screenshots / screen
+  // recording while a view-once page is open (FLAG_SECURE). No-op in a
+  // plain browser — the web cannot block system screenshots there; the
+  // APK wrapper is what enforces it.
+  function voSetSecure(on) {
+    try { if (window.A4PanelBridge && window.A4PanelBridge.setSecure) window.A4PanelBridge.setSecure(!!on); } catch (e) {}
+  }
   function openVoPage(m) {
     if (!m || !m.viewOnce) return;
     var mine = me && String(m.senderId) === String(me.id);
@@ -1369,6 +1377,7 @@
     if (mt === "text") {
       body.innerHTML = '<div class="vo-page-text">' + linkify(voTextCache[id] || m.body || "") + "</div>";
       page.classList.remove("hidden"); pushOverlayState();
+      voSetSecure(true); // screenshots / recording blocked while viewing
       voConsume(m); // the text is on screen: seen once, now opened
       return;
     }
@@ -1376,13 +1385,13 @@
     if (!url) { voPageMsg = null; showModal("View once", "<p>This media is no longer available.</p>", "OK"); return; }
     if (mt === "video") {
       var v = document.createElement("video");
-      v.src = url; v.controls = true; v.playsInline = true; v.autoplay = true;
+      v.src = url; v.controls = true; v.playsInline = true; v.autoplay = true; v.draggable = false;
       v.addEventListener("loadeddata", function () { voConsume(m); });
       v.addEventListener("error", function () { showMiniToast("Couldn't load this video"); });
       body.appendChild(v);
     } else if (mt === "image" || mt === "photo") {
       var im = document.createElement("img");
-      im.src = url; im.alt = "";
+      im.src = url; im.alt = ""; im.draggable = false;
       im.addEventListener("load", function () { voConsume(m); });
       im.addEventListener("error", function () { showMiniToast("Couldn't load this photo"); });
       body.appendChild(im);
@@ -1392,12 +1401,14 @@
       wireVoPageVoice(m);
     }
     page.classList.remove("hidden"); pushOverlayState();
+    voSetSecure(true); // screenshots / recording blocked while viewing
   }
   function closeVoPage() {
     var page = $("vo-page"); if (!page || page.classList.contains("hidden")) return;
     var a = page.querySelector("audio"); if (a) { try { a.pause(); } catch (e) {} }
     var v = page.querySelector("video"); if (v) { try { v.pause(); } catch (e) {} }
     page.classList.add("hidden");
+    voSetSecure(false); // VO page closed: screenshots / recording allowed again
     var body = $("vo-page-body"); if (body) body.innerHTML = "";
     voPageMsg = null;
     consumeOverlayState();
@@ -4863,6 +4874,17 @@
     });
     // Reply preview cancel
     $("reply-preview-cancel").addEventListener("click", clearReply);
+    // VO-SECURE (web side): no context menu / long-press menu, no text
+    // selection, no drag, no copy/cut on the view-once page. This stops
+    // every in-page Save / Share / Forward path; it cannot block a
+    // system screenshot in a browser (the APK wrapper's FLAG_SECURE
+    // does that — see voSetSecure).
+    (function () {
+      var vp = $("vo-page"); if (!vp) return;
+      ["contextmenu", "selectstart", "dragstart", "copy", "cut"].forEach(function (ev) {
+        vp.addEventListener(ev, function (e) { e.preventDefault(); });
+      });
+    })();
     // Media viewer / link viewer
     $("media-viewer-close").addEventListener("click", closeMediaViewer);
     $("vo-page-back").addEventListener("click", closeVoPage);

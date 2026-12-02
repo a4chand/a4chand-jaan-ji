@@ -757,6 +757,13 @@ button, .icon-btn, .chip, .tab, .chat-row, .profile-row { transition: background
 .vo-page-opened { text-align: center; color: #fff; font-size: 18px; line-height: 1.6; }
 .vo-page-opened .ic { width: 44px; height: 44px; opacity: .8; }
 .vo-page-opened-sub { font-size: 13px; opacity: .7; }
+/* VO-SECURE: nothing on the view-once page can be selected, dragged or
+   called up in a long-press menu; printing the page prints nothing.
+   The APK wrapper's FLAG_SECURE is what blocks system screenshots and
+   screen recordings (see voSetSecure in app.js). */
+#vo-page, #vo-page * { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+#vo-page img, #vo-page video { -webkit-user-drag: none; }
+@media print { #vo-page { display: none !important; } }
 /* View-once toggle on the media edit/send screen (cam-edit): WhatsApp-style
    "1" — off by default, teal when the send will be one-time. */
 .cam-vo-btn { flex: 0 0 auto; background: rgba(255,255,255,.12); color: #fff; border: 1px solid rgba(255,255,255,.35); border-radius: 20px; padding: 8px 12px; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; }
