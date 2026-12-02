@@ -12,6 +12,83 @@
 <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
+<!-- In-app camera (WhatsApp-style) — CAMERA-BLOCK-START -->
+<div id="cam-screen" class="cam-screen hidden" aria-label="Camera">
+  <video id="cam-video" autoplay playsinline muted></video>
+  <div class="cam-top">
+    <button id="cam-close" class="cam-round" type="button" aria-label="Close">✕</button>
+    <span class="cam-top-spacer"></span>
+    <button id="cam-flash" class="cam-round" type="button" aria-label="Flash">⚡</button>
+  </div>
+  <div id="cam-rec" class="cam-rec hidden"><span class="rec-dot"></span><span id="cam-rec-time">0:00</span><span class="cam-rec-hint">Recording… release to stop</span></div>
+  <div id="cam-filter-name" class="cam-filter-name hidden"></div>
+  <div id="cam-strip" class="cam-strip"></div>
+  <div class="cam-bottom">
+    <button id="cam-gallery-btn" class="cam-round" type="button" aria-label="Gallery">🖼️</button>
+    <button id="cam-fx" class="cam-round" type="button" aria-label="Effects">✨</button>
+    <button id="cam-shutter" class="cam-shutter" type="button" aria-label="Take photo"></button>
+    <button id="cam-flip" class="cam-round" type="button" aria-label="Switch camera">🔄</button>
+  </div>
+  <div class="cam-mode">
+    <button id="cam-mode-video" type="button">Video</button>
+    <button id="cam-mode-photo" class="active" type="button">Photo</button>
+  </div>
+  <input id="cam-gallery-input" type="file" accept="image/*,video/*" multiple class="hidden" />
+</div>
+
+<!-- Recents grid (multi-select, WhatsApp-style) -->
+<div id="cam-grid" class="cam-screen hidden" aria-label="Recents">
+  <div class="cam-grid-head">
+    <button id="cam-grid-close" class="cam-round" type="button" aria-label="Close">✕</button>
+    <strong>Recents ▾</strong>
+    <span style="flex:1"></span>
+  </div>
+  <div id="cam-grid-body" class="cam-grid-body"></div>
+  <button id="cam-grid-send" class="cam-grid-send hidden" type="button">➤ <span id="cam-grid-count">0</span></button>
+</div>
+
+<!-- Media edit (capture / pick ke baad) -->
+<div id="cam-edit" class="cam-screen hidden" aria-label="Edit media">
+  <div class="cam-edit-top">
+    <button id="cam-edit-back" class="cam-round" type="button" aria-label="Back">‹</button>
+    <span style="flex:1"></span>
+    <button id="cam-edit-rotate" class="cam-round" type="button" aria-label="Rotate">🔃</button>
+    <button id="cam-edit-sticker" class="cam-round" type="button" aria-label="Sticker">😀</button>
+    <button id="cam-edit-text" class="cam-round" type="button" aria-label="Add text">Aa</button>
+    <button id="cam-edit-draw" class="cam-round" type="button" aria-label="Draw">✏️</button>
+    <button id="cam-edit-crop" class="cam-round" type="button" aria-label="Crop">◫</button>
+  </div>
+  <div class="cam-edit-stage" id="cam-edit-stage">
+    <canvas id="cam-edit-canvas"></canvas>
+    <video id="cam-edit-video" class="hidden" controls playsinline></video>
+    <div id="cam-edit-hint" class="cam-edit-hint hidden">Drag to move the photo • scroll / pinch to zoom • tap Crop again when done</div>
+  </div>
+  <div id="cam-edit-film" class="cam-strip cam-film"></div>
+  <div id="cam-edit-textrow" class="cam-text-row hidden">
+    <input id="cam-edit-text-input" type="text" placeholder="Type text…" autocomplete="off" />
+    <span id="cam-edit-colors" class="cam-colors"></span>
+    <button id="cam-edit-text-add" class="btn-primary" type="button">Add</button>
+  </div>
+  <div class="cam-edit-bottom">
+    <input id="cam-edit-caption" type="text" placeholder="Add a caption…" autocomplete="off" />
+    <button id="cam-edit-send" class="cam-send-btn" type="button" aria-label="Send">➤</button>
+  </div>
+</div>
+
+<!-- Sticker picker -->
+<div id="cam-sticker-sheet" class="sheet hidden">
+  <div class="sheet-title">Stickers</div>
+  <div class="cam-sticker-tabs">
+    <button data-stk-tab="recent" class="active" type="button">Recent</button>
+    <button data-stk-tab="content" type="button">Content</button>
+    <button data-stk-tab="shapes" type="button">Shapes</button>
+    <button data-stk-tab="fav" type="button">Favorites</button>
+  </div>
+  <div id="cam-sticker-grid" class="cam-sticker-grid"></div>
+  <p class="hint">Double-tap a sticker to add it to Favorites.</p>
+</div>
+<!-- CAMERA-BLOCK-END -->
+
 <script>
 /* Paint dark BEFORE first paint: dark is the default theme, and the
    .dark class is otherwise only added by app.js after load — without
