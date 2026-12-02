@@ -153,7 +153,7 @@ check("(b) search exact name finds one user", r.status === 200 && r.json?.user?.
 r = await req("GET", "/api/chat-v2/search?username=test%20user%201", admin.token);
 check("(b) search is case-insensitive", r.status === 200 && r.json?.user?.id === u1.user.id);
 r = await req("GET", "/api/chat-v2/search?username=user1", admin.token);
-check("(b) search by email local-part finds user", r.status === 200 && r.json?.user?.id === u1.user.id);
+check("(b) search by email local-part finds NOBODY (username-only, 2026-12-03)", r.status === 200 && r.json?.user === null, `got ${JSON.stringify(r.json)}`);
 r = await req("GET", "/api/chat-v2/search?username=Test%20User", admin.token);
 check("(b) search partial name returns nothing", r.status === 200 && r.json?.user === null, `got ${JSON.stringify(r.json)}`);
 r = await req("GET", "/api/chat-v2/search?username=nobody", admin.token);
@@ -364,13 +364,17 @@ r = await req("POST", `/api/chat-v2/conversations/${dmId}/read`, u1.token);
 r = await req("POST", `/api/chat-v2/conversations/${dmId}/read`, u1.token);
 check("(k) double read is harmless", r.status === 200);
 
-// ---------- (m) search: full email, local-part via q, blocked excluded ----------
+// ---------- (m) search: email can no longer find anyone; blocked excluded ----------
+// (2026-12-03: username-only search — a Gmail must never be usable to find
+// a user, and no Chat V2 response carries an email.)
 r = await req("GET", "/api/chat-v2/search?email=user1@test.local", admin.token);
-check("(m) search by full email finds user", r.status === 200 && r.json?.user?.id === u1.user.id && r.json?.user?.email === "user1@test.local", `got ${r.status} ${r.text.slice(0, 160)}`);
+check("(m) search by full email finds NOBODY", r.status === 200 && r.json?.user === null, `got ${r.status} ${r.text.slice(0, 160)}`);
 r = await req("GET", "/api/chat-v2/search?q=user1", admin.token);
-check("(m) search by email local-part via q finds user", r.status === 200 && r.json?.user?.id === u1.user.id, `got ${r.status} ${r.text.slice(0, 160)}`);
+check("(m) search by email local-part via q finds NOBODY", r.status === 200 && r.json?.user === null, `got ${r.status} ${r.text.slice(0, 160)}`);
 r = await req("GET", "/api/chat-v2/search?email=USER1@TEST.LOCAL", admin.token);
-check("(m) search by full email is case-insensitive", r.status === 200 && r.json?.user?.id === u1.user.id);
+check("(m) search by full email (any case) finds NOBODY", r.status === 200 && r.json?.user === null, `got ${r.status} ${r.text.slice(0, 160)}`);
+r = await req("GET", "/api/chat-v2/search?username=Test%20User%201", admin.token);
+check("(m) search by username returns NO email field", r.status === 200 && r.json?.user?.id === u1.user.id && !("email" in (r.json?.user || {})), `got ${r.status} ${r.text.slice(0, 160)}`);
 r = await req("POST", "/api/chat-v2/block", admin.token, { userId: u2.user.id });
 check("(m) block user2 200", r.status === 200 && r.json?.blocked === true, `got ${r.status} ${r.text.slice(0, 120)}`);
 r = await req("GET", "/api/chat-v2/search?username=Test%20User%202", admin.token);
@@ -419,7 +423,7 @@ check("(p) clear restores panel name", dmShape2?.peer?.name === "Test User 1" &&
 r = await req("POST", "/api/chat-v2/block", admin.token, { userId: u2.user.id });
 check("(q) block 200", r.status === 200, `got ${r.status}`);
 r = await req("GET", "/api/chat-v2/blocked", admin.token);
-check("(q) blocked list has user2", r.status === 200 && r.json?.some((b) => b.userId === u2.user.id && b.username === "Test User 2" && b.email === "user2@test.local"), `got ${r.status} ${r.text.slice(0, 200)}`);
+check("(q) blocked list has user2, NO email field", r.status === 200 && r.json?.some((b) => b.userId === u2.user.id && b.username === "Test User 2" && !("email" in b)), `got ${r.status} ${r.text.slice(0, 200)}`);
 r = await req("POST", "/api/chat-v2/conversations", admin.token, { username: "Test User 2" });
 check("(q) DM create to blocked user: 403", r.status === 403, `got ${r.status}`);
 r = await req("POST", `/api/chat-v2/conversations/${dm2Id}/messages`, admin.token, { body: "blocked?" });

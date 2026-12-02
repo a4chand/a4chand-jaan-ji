@@ -102,13 +102,31 @@ check("settings: my avatar opens Settings (replaces the old menu Settings item)"
 check("home header: my DP + online/offline status under it", html.includes('id="my-avatar"') && html.includes('id="my-presence"') && js.includes("my-presence"));
 check("presence: online shown blue, else last seen D/M/YYYY HH:MM:SS", js.includes("presence-online") && js.includes("last seen") && js.includes("fmtDateTime") && css.includes("presence-online"));
 
-// (8) Search accepts email; found card shows name/@username/email/DP; tap -> server DM.
-check("search: email param handling (email= when @ present, username= otherwise)",
-  js.includes("/api/chat-v2/search?email=") && js.includes("/api/chat-v2/search?username=") && js.includes('indexOf("@")'));
-check("search: found card shows name, @username, email, DP; 'user not found' otherwise",
-  js.includes("user not found") && js.includes("esc(user.email") && js.includes("className = \"found\""));
+// (8) Search is username-ONLY; found card shows name/@username/DP (never an email); tap -> server DM.
+check("search: username-only param (no email= param, no @ sniffing)",
+  js.includes("/api/chat-v2/search?username=") && !js.includes("/api/chat-v2/search?email=") && !js.includes('indexOf("@")'));
+check("search: found card shows name + @username only, no email; 'user not found' otherwise",
+  js.includes("user not found") && !js.includes("esc(user.email") && !js.includes("user.email") && js.includes("className = \"found\""));
 check("search: tap starts SERVER DM via POST /api/chat-v2/conversations {username}, no local-only u_ id",
   js.includes('apiPost("/api/chat-v2/conversations", { username:') && !js.includes('"u_" +') && !js.includes("'u_' +"));
+// (8b) NO EMAIL anywhere in Chat V2 UI (2026-12-03): profile, search,
+// contacts, settings show the username only. Own phone number lives on the
+// own-profile Phone row (saved server-side, shown again on reopen).
+check("no-email: app.js never reads .email (code use, not comments)",
+  !/\.email\b/.test(js));
+check("no-email: profile subtitle is @username only",
+  js.includes('("profile-sub").textContent = (peer && peer.username ? "@" + peer.username : "")') && !js.includes("peer.email"));
+check("no-email: index.html has no email text at all",
+  !/email/i.test(html));
+check("no-email: sw.js has no email text at all", !/email/i.test(sw));
+check("phone: own-profile Phone row shows me.phone, editable via ownp-phone-row",
+  js.includes('("ownp-phone").textContent = (me && me.phone)') && js.includes("ownp-phone-row") &&
+  js.includes("ownp-phone-input") && js.includes("saveProfileFields({ phone:"));
+check("phone: profile save contract includes phone",
+  js.includes("POST /api/chat-v2/profile {name?,username?,dpUrl?,phone?}"));
+check("isolation: per-user local keys + owner wipe on account switch",
+  js.includes("a4cv2:owner") && js.includes("Switched account: wipe every per-user chat-v2 key"));
+
 check("no open user list: app.js has no user-list fetch", !js.includes("/api/users") && !js.includes("userList"));
 
 // (9) Conversations handled as a BARE ARRAY; messages fetched from the server.
@@ -344,7 +362,7 @@ check("notifications: honest closed-app limit stated (FCM not configured, no 1s 
 const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://localhost");
-  if (url.pathname === "/api/chat-v2/search") { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify({ user: { username: "saim", name: "Saim", email: "saim@example.com" } })); return; }
+  if (url.pathname === "/api/chat-v2/search") { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify({ user: { username: "saim", name: "Saim" } })); return; }
   if (url.pathname === "/api/chat-v2/conversations") { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify([{ id: 1, type: "dm", peer: { id: 2, username: "saim", name: "Saim", isOnline: true }, lastMessage: null, unreadCount: 0, isFavorite: false, isPinned: false, members: [] }])); return; }
   let p = path.join(DIR, decodeURIComponent(url.pathname === "/" ? "index.html" : url.pathname));
   if (!p.startsWith(DIR) || !fs.existsSync(p) || fs.statSync(p).isDirectory()) { res.writeHead(404); res.end("not found"); return; }
