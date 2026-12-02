@@ -16,6 +16,17 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/icon-192.png" />
     <link rel="manifest" href="/manifest.json" />
     <meta name="theme-color" content="#00ff00" />
+    <style>
+      /* SAFE-AREA NET (2026-12-02, header/hamburger fix): agar WebView ya
+         browser edge-to-edge chale to panel ka header status bar ke peeche
+         na chhupe — app shell aur mobile sidebar upar se safe-area jitna
+         neeche se shuru hon. Normal browser/APK mein env(...) = 0 hota hai,
+         to koi visual change nahi. */
+      #root > div { padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
+      @media (max-width: 767px) {
+        aside.fixed.left-0.top-0 { padding-top: env(safe-area-inset-top, 0px); }
+      }
+    </style>
     <meta name="msapplication-TileColor" content="#00ff00" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
