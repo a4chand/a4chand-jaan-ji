@@ -573,6 +573,7 @@
     if (had) consumeOverlayState();
   }
   function closeTopOverlay() {
+    if (!$("vo-page").classList.contains("hidden")) { closeVoPage(); return true; }
     if (!$("media-viewer").classList.contains("hidden")) { closeMediaViewer(); return true; }
     if (!$("link-viewer").classList.contains("hidden")) { closeLinkViewer(); return true; }
     if (!$("status-viewer").classList.contains("hidden")) { closeStatusViewer(); return true; }
@@ -1003,6 +1004,10 @@
         state.popMsgIds = {};
         if (hadPrev) freshPeer.forEach(function (m) { state.popMsgIds[String(m.id)] = true; });
         state.threadMessages = msgs;
+        // Cache view-once URLs on arrival — the next 2s poll comes back
+        // with mediaUrl: null (server consumes on first fetch), so the
+        // first sighting is the only chance to keep the URL.
+        msgs.forEach(function (mm) { if (mm.viewOnce && mm.mediaUrl) voMediaRemember(mm); });
         msgs.forEach(function (mm) { replyCache[String(mm.id)] = mm; });
         if (msgs.length) { var lm = msgs[msgs.length - 1]; lastStatusByConv[String(c.id)] = { status: lm.status || "sent", senderId: lm.senderId }; }
         renderThread(c);
@@ -1255,6 +1260,208 @@
   // mic badge, like WhatsApp. View-once voice: one listen, then "opened".
   function voVoiceOpened(id) { try { return !!lsGet("vovoice")[String(id)]; } catch (e) { return false; } }
   function markVoVoiceOpened(id) { var v = lsGet("vovoice"); v[String(id)] = true; lsSet("vovoice", v); }
+  // ---------- View-once MEDIA (VO-MEDIA-BLOCK-START) ----------
+  // WHY this exists: the server consumes view-once media on the FIRST
+  // foreground fetch (GET /messages?deliver=1) — the moment the receiver
+  // opens the chat the message is marked viewed in the DB, and the next
+  // 2s poll returns mediaUrl: null + viewedOnce: true. The client used to
+  // re-render from that, so view-once media could NEVER be played/viewed,
+  // not even once ("Voice message (6s)" with no player at all). So the
+  // viewing device is the authority here: the first time a view-once URL
+  // arrives it is cached (per user, in localStorage), rendering reads the
+  // CACHE + the device-local viewed flag, and the server's viewedOnce flag
+  // is ignored until this device really views it. Viewing consumes it:
+  // the cached URL is deleted and the message shows as opened. Exactly
+  // once, on this device. (The server file itself stays served by its
+  // unguessable URL; only this device's cached copy is dropped.)
+  var voMediaMem = {};
+  function voMediaCacheGet() { try { return JSON.parse(localStorage.getItem(lsKey("vomedia")) || "{}"); } catch (e) { return {}; } }
+  function voMediaCacheSet(v) { try { localStorage.setItem(lsKey("vomedia"), JSON.stringify(v)); } catch (e) {} }
+  function voMediaUrl(m) {
+    var id = String(m.id);
+    if (voMediaMem[id]) return voMediaMem[id];
+    var c = voMediaCacheGet();
+    if (c[id] && c[id].url) { voMediaMem[id] = c[id].url; return c[id].url; }
+    return null;
+  }
+  function voMediaRemember(m) {
+    if (!m || !m.viewOnce || !m.mediaUrl) return;
+    var id = String(m.id);
+    if (voMediaMem[id]) return;
+    voMediaMem[id] = m.mediaUrl;
+    var c = voMediaCacheGet();
+    if (!c[id]) {
+      c[id] = { url: m.mediaUrl, kind: m.mediaType || "", size: m.mediaSize || 0 };
+      var keys = Object.keys(c);
+      if (keys.length > 50) delete c[keys[0]];
+      voMediaCacheSet(c);
+    }
+  }
+  function voMediaViewed(id) { try { return !!lsGet("voviewed")[String(id)]; } catch (e) { return false; } }
+  function voMediaConsume(id) {
+    var v = lsGet("voviewed"); v[String(id)] = true; lsSet("voviewed", v);
+    delete voMediaMem[String(id)];
+    var c = voMediaCacheGet();
+    if (c[String(id)]) { delete c[String(id)]; voMediaCacheSet(c); }
+  }
+  function voMediaOpenedHtml(label) {
+    return '<span class="view-once">' + svgIcon("eye") + " " + esc(label || "View once message \u2014 already viewed") + "</span>";
+  }
+  function voMediaTileHtml(m, kindLabel, hint) {
+    return '<div class="vo-tile" data-vo-view="' + esc(String(m.id)) + '"><span class="vo-tile-eye">' + svgIcon("eye") + '</span><span class="vo-tile-label">' + esc(kindLabel) + '</span><span class="vo-tile-hint">' + esc(hint || "Tap to view once") + "</span></div>";
+  }
+  // ---------- View-once PAGE (VO-PAGE) ----------
+  // Tapping a view-once message opens a NEW full-screen page showing ONLY
+  // that one-time item — text, voice player, photo or video — with no
+  // Save / Forward / Share anywhere on it. Viewing/listening consumes it:
+  //   * text — on display (the text is on screen)
+  //   * photo / video — when it actually loads (a failed load never consumes)
+  //   * voice — when playback ENDS (one full listen; closing mid-play does
+  //     not consume, so it can still be listened to once)
+  // Going back shows the message as "opened" and it never opens again.
+  // The consume is also reported to the server (POST .../messages/:id/viewed)
+  // so the SENDER's side shows "opened" too — that is the only thing that
+  // consumes view-once on the server (a plain fetch never does).
+  var voPageMsg = null;
+  function voReportViewed(m) {
+    var c = state.openConv; if (!c || !m) return;
+    try {
+      apiPost("/api/chat-v2/conversations/" + encodeURIComponent(c.id) + "/messages/" + encodeURIComponent(m.id) + "/viewed", {}).catch(function () {});
+    } catch (e) {}
+  }
+  function voConsume(m) {
+    if (!m || !m.viewOnce) return;
+    var id = String(m.id);
+    var mt = m.mediaType || "text";
+    if (mt === "voice" || mt === "audio") markVoVoiceOpened(id);
+    else if (mt === "text") markViewedOnceText(id);
+    else voMediaConsume(id);
+    voReportViewed(m);
+    if (state.openConv) renderThread(state.openConv);
+  }
+  function voAlreadyOpened(m) {
+    if (!m || !m.viewOnce) return false;
+    var id = String(m.id);
+    var mt = m.mediaType || "text";
+    if (mt === "text") return viewedOnceText(id);
+    if (mt === "voice" || mt === "audio") return voVoiceOpened(id);
+    return voMediaViewed(id);
+  }
+  function openVoPage(m) {
+    if (!m || !m.viewOnce) return;
+    var mine = me && String(m.senderId) === String(me.id);
+    if (mine) return; // senders never open their own view-once message
+    if (voAlreadyOpened(m)) return; // opened once already: never reopen
+    var mt = m.mediaType || "text";
+    var id = String(m.id);
+    var c = state.openConv;
+    var page = $("vo-page"); if (!page) return;
+    var kindLabel = mt === "text" ? "View once message"
+      : (mt === "voice" || mt === "audio") ? "View once voice message"
+      : mt === "video" ? "View once video" : "View once photo";
+    // Pause anything playing in the thread so the one-time listen is clean.
+    document.querySelectorAll("#thread-body audio.msg-audio").forEach(function (a) { try { if (!a.paused) a.pause(); } catch (e) {} });
+    $("vo-page-name").textContent = m.senderName || "Someone";
+    $("vo-page-sub").textContent = kindLabel;
+    var foot = $("vo-page-foot"); if (foot) foot.textContent = "This message can only be viewed once";
+    var body = $("vo-page-body"); body.innerHTML = "";
+    voPageMsg = m;
+    if (mt === "text") {
+      body.innerHTML = '<div class="vo-page-text">' + linkify(voTextCache[id] || m.body || "") + "</div>";
+      page.classList.remove("hidden"); pushOverlayState();
+      voConsume(m); // the text is on screen: seen once, now opened
+      return;
+    }
+    var url = voMediaUrl(m) || m.mediaUrl;
+    if (!url) { voPageMsg = null; showModal("View once", "<p>This media is no longer available.</p>", "OK"); return; }
+    if (mt === "video") {
+      var v = document.createElement("video");
+      v.src = url; v.controls = true; v.playsInline = true; v.autoplay = true;
+      v.addEventListener("loadeddata", function () { voConsume(m); });
+      v.addEventListener("error", function () { showMiniToast("Couldn't load this video"); });
+      body.appendChild(v);
+    } else if (mt === "image" || mt === "photo") {
+      var im = document.createElement("img");
+      im.src = url; im.alt = "";
+      im.addEventListener("load", function () { voConsume(m); });
+      im.addEventListener("error", function () { showMiniToast("Couldn't load this photo"); });
+      body.appendChild(im);
+    } else { // voice / audio: the player lives on this page, not in the bubble
+      var aurl = url; if (/\.webm$/i.test(aurl)) aurl += "?audio=1";
+      body.innerHTML = '<div class="vo-page-voice">' + voicePlayerHtml(m, aurl, false, true, c) + "</div>";
+      wireVoPageVoice(m);
+    }
+    page.classList.remove("hidden"); pushOverlayState();
+  }
+  function closeVoPage() {
+    var page = $("vo-page"); if (!page || page.classList.contains("hidden")) return;
+    var a = page.querySelector("audio"); if (a) { try { a.pause(); } catch (e) {} }
+    var v = page.querySelector("video"); if (v) { try { v.pause(); } catch (e) {} }
+    page.classList.add("hidden");
+    var body = $("vo-page-body"); if (body) body.innerHTML = "";
+    voPageMsg = null;
+    consumeOverlayState();
+    if (state.openConv) renderThread(state.openConv);
+  }
+  // Voice player wiring for the VO page: same WhatsApp-style waveform
+  // behaviour as the thread player (play/pause, speed, seek, live time),
+  // but the listen only counts when playback ENDS — that is what consumes
+  // the message and shows "opened" right here on the page.
+  function wireVoPageVoice(m) {
+    var body = $("vo-page-body"); if (!body) return;
+    var audio = body.querySelector("audio.msg-audio"); if (!audio) return;
+    var playBtn = body.querySelector(".voice-play");
+    var waveEl = body.querySelector(".voice-wave");
+    var bars = waveEl ? waveEl.querySelectorAll(".vw-bar") : [];
+    var dotEl = body.querySelector(".voice-dot");
+    var timeEl = body.querySelector(".voice-time");
+    var speedBtn = body.querySelector(".voice-speed");
+    var rates = [1, 1.5, 2], rateIdx = 0;
+    var fmtT = function () {
+      var cur = audio.currentTime || 0;
+      var tot = (audio.duration && isFinite(audio.duration)) ? audio.duration : (m.durationSec || 0);
+      if (timeEl) timeEl.textContent = fmtDur(audio.paused ? (cur > 0 && cur < tot ? cur : tot) : cur);
+      var frac = tot > 0 ? Math.max(0, Math.min(1, cur / tot)) : 0;
+      for (var bi = 0; bi < bars.length; bi++) bars[bi].classList.toggle("played", (bi + 1) / bars.length <= frac);
+      if (dotEl) dotEl.style.left = (frac * 100) + "%";
+    };
+    audio.addEventListener("loadedmetadata", fmtT);
+    audio.addEventListener("error", function () {
+      // A dead file must never silently sit at 0:00 — say so, and do NOT
+      // mark it opened: the user never heard it.
+      if (timeEl) timeEl.textContent = "Couldn't load \u2014 tap play to retry";
+    });
+    audio.addEventListener("timeupdate", fmtT);
+    audio.addEventListener("play", function () { if (playBtn) playBtn.innerHTML = svgIcon("pause"); });
+    audio.addEventListener("pause", function () { if (playBtn) playBtn.innerHTML = svgIcon("play"); fmtT(); });
+    audio.addEventListener("ended", function () {
+      if (playBtn) playBtn.innerHTML = svgIcon("play");
+      fmtT();
+      voConsume(m); // one full listen: opened, never plays again
+      var b = $("vo-page-body");
+      if (b) b.innerHTML = '<div class="vo-page-opened">' + svgIcon("eye") + "<div>Voice message opened</div>" + '<div class="vo-page-opened-sub">This message can\u2019t be played again</div></div>';
+      var f = $("vo-page-foot"); if (f) f.textContent = "Opened \u2014 this message can't be viewed again";
+    });
+    if (playBtn) playBtn.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      if (audio.paused) { if (audio.error) { try { audio.load(); } catch (e) {} } var p = audio.play(); if (p && p.catch) p.catch(function () {}); playBtn.innerHTML = svgIcon("pause"); }
+      else { audio.pause(); playBtn.innerHTML = svgIcon("play"); }
+    });
+    if (speedBtn) speedBtn.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      rateIdx = (rateIdx + 1) % rates.length;
+      audio.playbackRate = rates[rateIdx];
+      speedBtn.textContent = (rates[rateIdx] === 1 ? "1" : rates[rateIdx]) + "\u00d7";
+    });
+    if (waveEl) waveEl.addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      var r = waveEl.getBoundingClientRect();
+      var tot = (audio.duration && isFinite(audio.duration)) ? audio.duration : (m.durationSec || 0);
+      if (tot > 0) { audio.currentTime = Math.max(0, Math.min(1, (ev.clientX - r.left) / r.width)) * tot; fmtT(); }
+    });
+    fmtT();
+  }
+  // ---------- View-once MEDIA (VO-MEDIA-BLOCK-END) ----------
   function voiceWaveBars(seedStr, n) {
     var h = 7; for (var i = 0; i < seedStr.length; i++) h = (h * 31 + seedStr.charCodeAt(i)) % 9973;
     var bars = [];
@@ -1301,7 +1508,17 @@
     var qHtml = q ? '<div class="msg-quote" data-qtarget="' + esc(String(q.id || "")) + '"><span class="q-name">' + esc(q.name) + '</span><span class="q-text">' + esc(q.text) + "</span></div>" : "";
     if (m.deletedForAll || m.body === null) inner = '<span class="view-once">This message was deleted</span>';
     else if (mt === "image" || mt === "photo") {
-      if (m.mediaUrl) {
+      if (m.viewOnce) {
+        // View-once photo: the receiver taps once to view it; the sender
+        // sees a placeholder (like view-once voice/text). The URL comes
+        // from the device cache — the server strips it on the next poll.
+        if (mine) inner = m.viewedOnce ? voMediaOpenedHtml("View once photo \u2014 opened") : voMediaOpenedHtml("View once photo");
+        else if (voMediaViewed(String(m.id))) inner = voMediaOpenedHtml("View once photo \u2014 already viewed");
+        else if (voMediaUrl(m) || m.mediaUrl) inner = voMediaTileHtml(m, "View once photo");
+        else inner = voMediaOpenedHtml("View once photo \u2014 no longer available");
+        var capI = captionTextOf(m);
+        if (capI) inner += '<span class="msg-cap">' + linkify(capI) + "</span>";
+      } else if (m.mediaUrl) {
         var src = mediaBlobCache[m.id] || m.mediaUrl;
         if (mediaBlobCache[m.id] || autoDlEnabled("image")) {
           // Downloaded: just the image (WhatsApp shows no Download row
@@ -1312,35 +1529,47 @@
           // download) — no separate size + Download button row.
           inner += '<div class="msg-media-ph" data-kind="image" data-dl="' + esc(m.mediaUrl || "") + '" data-name="' + esc(fileNameOf(m)) + '"><span class="ph-dl">' + svgIcon("download") + '</span><span class="ph-label">Photo' + (m.mediaSize != null ? " · " + esc(fmtMB(Number(m.mediaSize))) : "") + '</span><span class="hint dl-status">Tap to download</span></div>';
         }
+        var capI2 = captionTextOf(m);
+        if (capI2) inner += '<span class="msg-cap">' + linkify(capI2) + "</span>";
       } else inner = svgIcon("image") + " Photo";
-      var capI = captionTextOf(m);
-      inner += (capI ? '<span class="msg-cap">' + linkify(capI) + "</span>" : "") + (m.viewOnce ? ' <span class="view-once">(view once)</span>' : "");
     }
     else if (mt === "video") {
-      if (m.mediaUrl) {
+      if (m.viewOnce) {
+        // View-once video: same once-only flow as a view-once photo.
+        if (mine) inner = m.viewedOnce ? voMediaOpenedHtml("View once video \u2014 opened") : voMediaOpenedHtml("View once video");
+        else if (voMediaViewed(String(m.id))) inner = voMediaOpenedHtml("View once video \u2014 already viewed");
+        else if (voMediaUrl(m) || m.mediaUrl) inner = voMediaTileHtml(m, "View once video");
+        else inner = voMediaOpenedHtml("View once video \u2014 no longer available");
+        var capV = captionTextOf(m);
+        if (capV) inner += '<span class="msg-cap">' + linkify(capV) + "</span>";
+      } else if (m.mediaUrl) {
         var vsrc = mediaBlobCache[m.id] || m.mediaUrl;
         if (mediaBlobCache[m.id]) {
           inner += '<div class="video-thumb" data-viewer-src="' + esc(vsrc) + '" data-viewer-kind="video" data-viewer-cap="' + esc(captionTextOf(m)) + '"><span class="play-badge">' + svgIcon("play") + '</span><span class="vid-dur">' + esc(fmtDur(m.durationSec || 0)) + "</span></div>";
         } else {
           inner += '<div class="msg-media-ph" data-kind="video" data-dl="' + esc(m.mediaUrl || "") + '" data-name="' + esc(fileNameOf(m)) + '"><span class="ph-dl">' + svgIcon("download") + '</span><span class="ph-label">Video' + (m.mediaSize != null ? " · " + esc(fmtMB(Number(m.mediaSize))) : "") + '</span><span class="hint dl-status">Tap to download</span></div>';
         }
+        var capV2 = captionTextOf(m);
+        if (capV2) inner += '<span class="msg-cap">' + linkify(capV2) + "</span>";
       } else inner = svgIcon("video") + " Video";
-      var capV = captionTextOf(m);
-      inner += (capV ? '<span class="msg-cap">' + linkify(capV) + "</span>" : "") + (m.viewOnce ? ' <span class="view-once">(view once)</span>' : "");
     }
     else if (mt === "audio" || mt === "voice") {
       var audioUrl = m.mediaUrl || "";
       if (audioUrl && /\.webm$/i.test(audioUrl)) audioUrl += "?audio=1";
       if (m.viewOnce) {
-        // View-once voice: the sender sees a placeholder (like view-once
-        // text); the receiver gets ONE listen, then it shows as opened.
-        if (mine) inner = '<span class="view-once">' + svgIcon("eye") + " View once message</span>";
-        else if (voVoiceOpened(String(m.id)) || m.viewedOnce) inner = '<span class="view-once">' + svgIcon("eye") + " Voice message opened</span>";
-        else inner = m.mediaUrl ? voicePlayerHtml(m, audioUrl, mine, true, c) : "Voice message";
+        // View-once voice: the sender sees a placeholder (or "opened" once
+        // the receiver listened); the receiver taps the tile to open the
+        // full-screen VO page, where the player lives — one full listen,
+        // then it shows as opened. The URL comes from the device cache:
+        // only a real listen on this device (voVoiceOpened) counts.
+        if (mine) inner = '<span class="view-once">' + svgIcon("eye") + (m.viewedOnce ? " View once message \u2014 opened" : " View once message") + "</span>";
+        else if (voVoiceOpened(String(m.id))) inner = '<span class="view-once">' + svgIcon("eye") + " Voice message opened</span>";
+        else if (voMediaUrl(m) || m.mediaUrl) inner = voMediaTileHtml(m, "View once voice message", "Tap to listen once");
+        else inner = voMediaOpenedHtml("Voice message \u2014 no longer available");
       } else {
         inner = m.mediaUrl ? voicePlayerHtml(m, audioUrl, mine, false, c) : "Voice message";
       }
-      if (m.durationSec && !m.mediaUrl) inner += " (" + m.durationSec + "s)";
+      if (m.durationSec && !m.mediaUrl && !m.viewOnce) inner += " (" + m.durationSec + "s)";
     }
     else if (mt === "document") {
       inner = m.mediaUrl ? fileCardHtml(m) : svgIcon("doc") + " " + esc(m.body || "Document");
@@ -1348,7 +1577,7 @@
     else if (mt === "text" && m.viewOnce) {
       // Sender sees a view-once placeholder (WhatsApp: you cannot view your
       // own view-once message); the receiver taps once to reveal it.
-      inner = mine ? '<span class="view-once">' + svgIcon("eye") + " View once message</span>" : voTextHtml(m);
+      inner = mine ? '<span class="view-once">' + svgIcon("eye") + (m.viewedOnce ? " View once message \u2014 opened" : " View once message") + "</span>" : voTextHtml(m);
     }
     else inner = linkify(m.body || "");
     // BUG 2 FIX: prepend the quote (skipped for deleted messages).
@@ -1403,6 +1632,7 @@
   function viewerResetZoom() { viewerZoom = { scale: 1, x: 0, y: 0 }; var im = $("media-viewer-body").querySelector("img"); if (im) im.style.transform = ""; }
   function viewerSave() {
     if (!viewerState.src) return;
+    if (viewerState.viewOnce) return; // view-once media is never saved
     var btn = $("media-viewer-download");
     downloadWithProgress(viewerState.src, function () {}).then(function (blob) {
       if (!blob) return;
@@ -1412,13 +1642,16 @@
   }
   function viewerForward() {
     var m = viewerState.msg; if (!m) return;
+    if (viewerState.viewOnce) { showMiniToast("View once media can't be forwarded"); return; }
     closeMediaViewer();
     forwardMessages([m]);
   }
   function openMediaViewer(src, kind, caption, name, meta) {
     if (!src) return;
     meta = meta || {};
-    viewerState = { src: src, kind: kind, name: name || "media", msg: meta.msg || null };
+    viewerState = { src: src, kind: kind, name: name || "media", msg: meta.msg || null, viewOnce: !!meta.viewOnce };
+    // View-once media can never be saved, forwarded or shared (WhatsApp).
+    ["media-viewer-download", "media-viewer-forward", "media-viewer-more"].forEach(function (id) { var b = $(id); if (b) b.classList.toggle("hidden", !!meta.viewOnce); });
     viewerResetZoom();
     var body = $("media-viewer-body"); body.innerHTML = "";
     if (kind === "video") {
@@ -1444,7 +1677,7 @@
     $("media-viewer").classList.add("hidden");
     $("media-viewer").classList.remove("mv-ui-hidden");
     $("media-viewer-body").innerHTML = "";
-    viewerState = { src: null, kind: null, name: null, msg: null };
+    viewerState = { src: null, kind: null, name: null, msg: null, viewOnce: null };
     viewerResetZoom();
     consumeOverlayState();
   }
@@ -1529,6 +1762,10 @@
         openMediaViewer(el.getAttribute("data-viewer-src"), el.getAttribute("data-viewer-kind"), el.getAttribute("data-viewer-cap"), fileNameOf(m), { sender: mine ? "You" : (m.senderName || "Someone"), when: m.createdAt, msg: m });
       });
     });
+    // View-once photo/video tile: tap opens it exactly once (no download).
+    node.querySelectorAll("[data-vo-view]").forEach(function (el) {
+      el.addEventListener("click", function (ev) { ev.stopPropagation(); openVoPage(m); });
+    });
     // File card (APK / document): tap downloads it (with MB progress) and
     // the browser opens it from the download.
     node.querySelectorAll(".file-card").forEach(function (el) {
@@ -1555,11 +1792,15 @@
         else if (act === "open") openLinkViewer(url);
       });
     });
-    // View-once text: tap once to reveal.
+    // View-once text: tap opens the full-screen VO page (one view only).
     node.querySelectorAll("[data-vo-text]").forEach(function (el) {
       el.addEventListener("click", function (ev) {
         ev.stopPropagation();
         var id = el.getAttribute("data-vo-text");
+        var found = null;
+        (state.threadMessages || []).forEach(function (x) { if (String(x.id) === String(id)) found = x; });
+        if (found) { openVoPage(found); return; }
+        // Fallback (message not in the loaded page): reveal inline once.
         voRevealed[id] = true;
         markViewedOnceText(id);
         el.outerHTML = linkify(voTextCache[id] || "");
@@ -1599,6 +1840,12 @@
         document.querySelectorAll("#thread-body .voice-play").forEach(function (b) { if (b !== playBtn) b.innerHTML = svgIcon("play"); });
       };
       audio.addEventListener("loadedmetadata", fmtVoiceTime);
+      audio.addEventListener("error", function () {
+        // A dead file (e.g. wiped from the server disk by a redeploy)
+        // must never silently sit at 0:00 — say so, and do NOT mark a
+        // view-once voice opened: the user never heard it.
+        if (timeEl) timeEl.textContent = "Couldn't load \u2014 tap play to retry";
+      });
       audio.addEventListener("timeupdate", fmtVoiceTime);
       audio.addEventListener("ended", function () {
         if (playBtn) playBtn.innerHTML = svgIcon("play");
@@ -1608,7 +1855,7 @@
       });
       if (playBtn) playBtn.addEventListener("click", function (ev) {
         ev.stopPropagation();
-        if (audio.paused) { pauseOthers(); var p = audio.play(); if (p && p.catch) p.catch(function () {}); playBtn.innerHTML = svgIcon("pause"); }
+        if (audio.paused) { pauseOthers(); if (audio.error) { try { audio.load(); } catch (e) {} } var p = audio.play(); if (p && p.catch) p.catch(function () {}); playBtn.innerHTML = svgIcon("pause"); }
         else { audio.pause(); playBtn.innerHTML = svgIcon("play"); }
       });
       if (speedBtn) speedBtn.addEventListener("click", function (ev) {
@@ -1686,7 +1933,7 @@
     // Video auto-download (Settings ON): start the download as soon as
     // the message renders, with MB progress in the placeholder — at most
     // once per message (the thread re-renders every 2s).
-    if ((mt === "video") && m.mediaUrl && autoDlEnabled("video") && !mediaBlobCache[m.id] && !autoDlStarted[m.id]) {
+    if ((mt === "video") && !m.viewOnce && m.mediaUrl && autoDlEnabled("video") && !mediaBlobCache[m.id] && !autoDlStarted[m.id]) {
       autoDlStarted[m.id] = true;
       var btn = node.querySelector("[data-dl]");
       if (btn) startDownload(btn);
@@ -1849,6 +2096,13 @@
   }
   // Forward one or more messages (selection mode AND the media viewer share it).
   function forwardMessages(msgs) {
+    // View-once messages can never be forwarded (WhatsApp): forwarding
+    // would leak media the sender meant to be seen once.
+    if (msgs.some(function (x) { return x.viewOnce; })) {
+      msgs = msgs.filter(function (x) { return !x.viewOnce; });
+      if (!msgs.length) { showModal("Forward", "<p>View once messages can't be forwarded.</p>", "OK"); return; }
+      showMiniToast("View once messages were not forwarded");
+    }
     var list = $("forward-list"); list.innerHTML = "";
     state.conversations.forEach(function (c) {
       var row = document.createElement("div"); row.className = "chat-row";
@@ -1873,7 +2127,7 @@
     var editBtn = document.querySelector('#msg-menu [data-msg-act="edit"]');
     if (editBtn) editBtn.classList.toggle("hidden", !mine);
     var dlBtn = document.querySelector('#msg-menu [data-msg-act="download"]');
-    if (dlBtn) dlBtn.classList.toggle("hidden", !m.mediaUrl);
+    if (dlBtn) dlBtn.classList.toggle("hidden", !m.mediaUrl || !!m.viewOnce);
     showSheet($("msg-menu"));
   }
   function handleMsgAction(act) {
@@ -1883,6 +2137,7 @@
     if (act === "close") return;
     if (act === "reply") { clearSelection(); setReply(m); return; }
     if (act === "download") {
+      if (m.viewOnce) { showMiniToast("View once media can't be downloaded"); return; }
       if (m.mediaUrl) downloadWithProgress(m.mediaUrl, function () {}).then(function (blob) { if (blob) triggerBlobDownload(blob, fileNameOf(m) || "media"); });
       return;
     }
@@ -2654,6 +2909,7 @@
   var camBound = false, camScreenOpen = false, camGridOpen = false, camEditOpen = false;
   var camRec = null; // {rec, chunks, start, timer}
   var camItems = [], camCurrent = 0, camTool = "move";
+  var camEditViewOnce = false; // one-time toggle on the media edit/send screen
   var camTextColor = "#ffffff", camPendingTextPoint = null;
   var camGridSel = [];
   var CAM_FILTERS = [
@@ -2762,7 +3018,7 @@
           var rt = opts.replyTo || (replyTarget ? replyTarget.id : null);
           if (idx === 1) clearReply();
           sendMessage(c, {
-            body: (idx === 1 && caption) ? caption : f.name,
+            body: (idx === 1) ? caption : "",  // FILENAME FIX (2026-12-02): never store the file name as the body — no caption means NO text at all
             mediaType: isVideo ? "video" : "image",
             mediaUrl: up.url,
             mediaSize: up.size || f.size,
@@ -3062,6 +3318,7 @@
     camShow("cam-edit"); camEditOpen = true; pushOverlayState();
     camRenderFilm();
     $("cam-edit-caption").value = "";
+    camEditViewOnce = false; var voB = $("cam-edit-vo"); if (voB) voB.classList.remove("on");
     $("cam-edit-textrow").classList.add("hidden");
     $("cam-edit-hint").classList.add("hidden");
     camLoadCurrent();
@@ -3442,11 +3699,13 @@
     var c = state.openConv; if (!c) return;
     var items = camItems.slice();
     var caption = $("cam-edit-caption").value.trim();
+    var vo = camEditViewOnce;
+    camEditViewOnce = false; var voB2 = $("cam-edit-vo"); if (voB2) voB2.classList.remove("on");
     closeCamEdit();
     Promise.all(items.map(camExportItem)).then(function (files) {
       files = files.filter(Boolean);
       if (!files.length) return;
-      sendMediaFiles(files, { caption: caption });
+      sendMediaFiles(files, { caption: caption, viewOnce: vo });
     });
   }
   function bindCamUI() {
@@ -3480,6 +3739,12 @@
     $("cam-edit-crop").addEventListener("click", function () { camSetTool(camTool === "crop" ? "move" : "crop"); });
     $("cam-edit-text-add").addEventListener("click", camAddText);
     $("cam-edit-send").addEventListener("click", camSendEdit);
+    var voBtn = $("cam-edit-vo");
+    if (voBtn) voBtn.addEventListener("click", function () {
+      camEditViewOnce = !camEditViewOnce;
+      voBtn.classList.toggle("on", camEditViewOnce);
+      showMiniToast(camEditViewOnce ? "View once on \u2014 the receiver can open it once" : "View once off");
+    });
     document.querySelectorAll("#cam-sticker-sheet [data-stk-tab]").forEach(function (b) { b.addEventListener("click", function () { renderStickers(b.dataset.stkTab); }); });
     // text colour dots
     var colors = ["#ffffff", "#000000", "#ffeb3b", "#25d366", "#f44336", "#2196f3"];
@@ -3755,6 +4020,8 @@
         // with no mediaUrl is rejected by the server (400) — that is why
         // voice messages never arrived before.
         var blob = new Blob(voiceChunks, { type: mime });
+        // An empty recording must never be sent as a dead 0:00 message.
+        if (!blob.size) { hideVoiceBar(); showModal("Voice message", "<p>Nothing was recorded — hold the mic and try again.</p>", "OK"); return; }
         // Audio extension matches the MIME: .m4a for audio/mp4, .weba for
         // audio/webm — never .webm (served as video/webm, unplayable).
         var vext = mime.indexOf("audio/mp4") === 0 ? ".m4a" : (mime.indexOf("audio/webm") === 0 ? ".weba" : ".webm");
@@ -3891,7 +4158,9 @@
 
   // ---------- contact / group profile ----------
   function profileMediaItems() {
-    return (state.threadMessages || []).filter(function (m) { return m.mediaUrl || firstUrl(m.body || ""); });
+    // View-once media never appears in the profile media grid: it is
+    // viewable once, in the thread, and must not be re-openable from here.
+    return (state.threadMessages || []).filter(function (m) { return !m.viewOnce && (m.mediaUrl || firstUrl(m.body || "")); });
   }
   function renderProfileMedia() {
     var grid = $("profile-media-grid"); if (!grid) return;
@@ -4596,6 +4865,7 @@
     $("reply-preview-cancel").addEventListener("click", clearReply);
     // Media viewer / link viewer
     $("media-viewer-close").addEventListener("click", closeMediaViewer);
+    $("vo-page-back").addEventListener("click", closeVoPage);
     $("media-viewer-download").addEventListener("click", viewerSave);
     $("media-viewer-forward").addEventListener("click", viewerForward);
     $("media-viewer-more").addEventListener("click", function () { showSheet($("viewer-menu-sheet")); });
@@ -4604,7 +4874,7 @@
         var act = b.dataset.viewerAct; hideSheets();
         if (act === "save") viewerSave();
         else if (act === "forward") viewerForward();
-        else if (act === "share") { if (navigator.share) navigator.share({ url: viewerState.src || "", title: viewerState.name || "Media" }).catch(function () {}); else copyText(viewerState.src || ""); }
+        else if (act === "share") { if (viewerState.viewOnce) { showMiniToast("View once media can't be shared"); return; } if (navigator.share) navigator.share({ url: viewerState.src || "", title: viewerState.name || "Media" }).catch(function () {}); else copyText(viewerState.src || ""); }
         else if (act === "info") showModal("Media info", "<p><strong>File:</strong> " + esc(viewerState.name || "Media") + "<br /><strong>Type:</strong> " + esc(viewerState.kind || "") + "<br /><strong>From:</strong> " + esc($("media-viewer-name").textContent || "") + "</p>", "OK");
       });
     });

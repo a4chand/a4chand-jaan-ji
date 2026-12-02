@@ -71,6 +71,7 @@
   </div>
   <div class="cam-edit-bottom">
     <input id="cam-edit-caption" type="text" placeholder="Add a caption…" autocomplete="off" />
+    <button id="cam-edit-vo" class="cam-vo-btn" type="button" aria-label="View once">1 &middot; View once</button>
     <button id="cam-edit-send" class="cam-send-btn" type="button" aria-label="Send">➤</button>
   </div>
 </div>
@@ -860,6 +861,22 @@ try { var __dark = true; for (var __i = 0; __i < localStorage.length; __i++) { v
   </div>
   <div id="media-viewer-body" class="media-viewer-body"></div>
   <div id="media-viewer-cap" class="media-viewer-cap"></div>
+</div>
+
+<!-- View-once page (full screen): tapping a view-once message opens ONLY
+     that one-time item here — text, voice player, photo or video. No Save /
+     Forward / Share anywhere on this page. After viewing/listening once and
+     going back, the message shows "opened" and never opens again. -->
+<div id="vo-page" class="media-viewer hidden">
+  <div class="mv-top">
+    <button id="vo-page-back" type="button" aria-label="Back">&#8249;</button>
+    <div class="mv-title">
+      <strong id="vo-page-name">&mdash;</strong>
+      <span id="vo-page-sub">View once</span>
+    </div>
+  </div>
+  <div id="vo-page-body" class="vo-page-body"></div>
+  <div id="vo-page-foot" class="vo-page-foot">This message can only be viewed once</div>
 </div>
 
 <!-- Media viewer three-dot menu -->

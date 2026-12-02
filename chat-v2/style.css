@@ -352,6 +352,13 @@ body {
 .msg-media-ph .ph-dl .ic { width: 24px; height: 24px; }
 .msg-media-ph .ph-label { font-weight: 600; font-size: 14px; }
 .msg-media-ph .hint { font-size: 12px; }
+/* View-once media placeholder tile (VO-MEDIA): tap once to view, then gone. */
+.vo-tile { background: rgba(0,0,0,.16); border-radius: 8px; padding: 12px; text-align: center; font-size: 14px; line-height: 1.6; min-height: 180px; width: 250px; max-width: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; cursor: pointer; color: var(--text); border: 1px dashed rgba(127,127,127,.5); }
+.vo-tile-eye { width: 52px; height: 52px; border-radius: 50%; background: rgba(0,0,0,.4); color: #fff; display: flex; align-items: center; justify-content: center; border: 2px solid rgba(255,255,255,.85); flex: 0 0 auto; }
+.vo-tile-eye .ic { width: 24px; height: 24px; }
+.vo-tile-label { font-weight: 600; font-size: 14px; }
+.vo-tile-hint { font-size: 12px; opacity: .75; }
+body.dark .vo-tile { background: rgba(0,0,0,.35); }
 /* WhatsApp-style voice player (VOICE-BLOCK-START): speed pill + play/pause
    + waveform bars (played bars change colour, dot rides the playhead) +
    duration below. Outgoing = green bubble, incoming = dark bubble. */
@@ -730,3 +737,27 @@ button, .icon-btn, .chip, .tab, .chat-row, .profile-row { transition: background
 .up-ring-fg { fill: none; stroke: #25d366; stroke-width: 5; stroke-linecap: round; }
 .up-cancel { position: absolute; width: 30px; height: 30px; border-radius: 50%; border: none; background: rgba(0,0,0,.55); color: #fff; font-size: 15px; cursor: pointer; display: flex; align-items: center; justify-content: center; }
 /* ===== In-app camera — CAMERA-BLOCK-END ===== */
+
+/* View-once page (VO-PAGE): full-screen, only the one-time item. Reuses
+   .media-viewer positioning; its own body/foot so the top bar never covers
+   the content. The voice player reuses the thread styles (white on black). */
+#vo-page .mv-top { position: absolute; top: 0; left: 0; right: 0; z-index: 3; display: flex; align-items: center; gap: 4px; padding: calc(10px + var(--safe-t)) 8px 8px; color: #fff; background: linear-gradient(rgba(0,0,0,.55), rgba(0,0,0,0)); }
+#vo-page .mv-top button { background: none; border: none; color: #fff; font-size: 22px; cursor: pointer; padding: 6px 8px; border-radius: 50%; display: flex; align-items: center; justify-content: center; }
+#vo-page .mv-top button:active { background: rgba(255,255,255,.15); }
+#vo-page .mv-title { display: flex; flex-direction: column; line-height: 1.25; }
+#vo-page .mv-title strong { font-size: 15px; }
+#vo-page .mv-title span { font-size: 12px; opacity: .8; }
+.vo-page-body { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: calc(70px + var(--safe-t)) 16px calc(60px + var(--safe-b)); overflow: auto; }
+.vo-page-body img { max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 8px; }
+.vo-page-body video { max-width: 100%; max-height: 100%; border-radius: 8px; background: #000; }
+.vo-page-text { font-size: 20px; line-height: 1.55; max-width: 560px; text-align: center; word-break: break-word; color: #fff; }
+.vo-page-text a { color: #7dd3fc; }
+.vo-page-voice { width: 100%; max-width: 420px; background: rgba(255,255,255,.08); border-radius: 14px; padding: 16px; }
+.vo-page-foot { position: absolute; left: 0; right: 0; bottom: 0; z-index: 3; color: #bbb; text-align: center; padding: 10px 16px calc(14px + var(--safe-b)); font-size: 13px; }
+.vo-page-opened { text-align: center; color: #fff; font-size: 18px; line-height: 1.6; }
+.vo-page-opened .ic { width: 44px; height: 44px; opacity: .8; }
+.vo-page-opened-sub { font-size: 13px; opacity: .7; }
+/* View-once toggle on the media edit/send screen (cam-edit): WhatsApp-style
+   "1" — off by default, teal when the send will be one-time. */
+.cam-vo-btn { flex: 0 0 auto; background: rgba(255,255,255,.12); color: #fff; border: 1px solid rgba(255,255,255,.35); border-radius: 20px; padding: 8px 12px; font-size: 13px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.cam-vo-btn.on { background: var(--wa-teal); border-color: var(--wa-teal); }
