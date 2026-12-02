@@ -9,7 +9,7 @@
   --text: #111b21; --muted: #667781; --accent: #00a884; --accent2: #25d366;
   --wa-green: #25d366; --wa-teal: #128c7e; --wa-dark: #075e54;
   --blue: #53bdeb; --red: #f15c6d; --green: #00a884; --gold: #c98a04;
-  --border: #e9edef; --bubble-out: #d9fdd3; --bubble-in: #ffffff;
+  --border: #e9edef; --wa-border: #e9edef; --bubble-out: #d9fdd3; --bubble-in: #ffffff;
   --chat-bg: #efeae2;
   --safe-t: env(safe-area-inset-top, 0px); --safe-b: env(safe-area-inset-bottom, 0px);
   --safe-l: env(safe-area-inset-left, 0px); --safe-r: env(safe-area-inset-right, 0px);
@@ -20,8 +20,9 @@ html, body { height: 100%; }
    and the Android navigation bar at the bottom melt into the app — no cut,
    no line. theme-color meta (updated per theme in applyAppearance) paints
    the status bar itself. */
-html { background: var(--bg); }
+html { background: #111b21; }
 html:has(body.dark) { background: #111b21; }
+html:has(body:not(.dark)) { background: #ffffff; }
 body {
   background: var(--bg); color: var(--text);
   font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
@@ -182,20 +183,26 @@ body {
 .msg .edited { font-size: 10px; color: #8696a0; }
 .msg .view-once { font-style: italic; color: var(--gold); }
 .msg .msg-sender { font-size: 13px; font-weight: 700; color: var(--wa-teal); }
-.msg .msg-media { max-width: 100%; border-radius: 8px; display: block; margin-bottom: 4px; }
+.msg .msg-media { max-width: 100%; width: 100%; max-height: 320px; object-fit: cover; border-radius: 8px; display: block; margin-bottom: 4px; }
 .msg .msg-audio { width: 100%; min-width: 200px; }
 .msg .msg-doc { color: var(--wa-teal); text-decoration: none; font-weight: 600; }
 .msg .msg-link { color: var(--wa-teal); text-decoration: underline; word-break: break-all; }
-.msg.media-msg { padding: 4px 4px 6px; max-width: 82%; }
+/* WhatsApp-sized image bubble: max 300px wide (never the whole screen),
+   image capped at 320px tall — a tall portrait photo no longer makes a
+   giant bubble. */
+.msg.media-msg { padding: 4px 4px 6px; max-width: min(300px, 82%); }
 .msg.media-msg .msg-media { margin-bottom: 0; border-radius: 8px 8px 0 0; }
 .msg.media-msg .msg-cap { padding: 6px 6px 0; display: block; }
 .msg.media-msg .msg-time { margin-right: 4px; }
-.msg-media-wrap { position: relative; cursor: pointer; }
+.msg-media-wrap { position: relative; cursor: pointer; width: 250px; max-width: 100%; }
 .msg-media-wrap img { display: block; }
-.video-thumb { position: relative; cursor: pointer; border-radius: 8px; overflow: hidden; background: #000; min-height: 120px; display: flex; align-items: center; justify-content: center; }
+.video-thumb { position: relative; cursor: pointer; border-radius: 8px; overflow: hidden; background: #000; min-height: 170px; max-height: 300px; width: 250px; max-width: 100%; display: flex; align-items: center; justify-content: center; }
 .video-thumb .play-badge { width: 52px; height: 52px; border-radius: 50%; background: rgba(0,0,0,.55); color: #fff; font-size: 22px; display: flex; align-items: center; justify-content: center; }
 .video-thumb .vid-dur { position: absolute; right: 8px; bottom: 8px; background: rgba(0,0,0,.6); color: #fff; font-size: 11px; padding: 2px 6px; border-radius: 6px; }
 .thread-typing { padding: 4px 16px; font-size: 12px; color: var(--wa-teal); background: var(--chat-bg); }
+/* Date separator pill — theme-aware (was inline white bg + grey text,
+   which stuck out as a white pill in dark mode). */
+.date-sep { align-self: center; background: #fff; border-radius: 8px; box-shadow: 0 1px 1px rgba(0,0,0,.12); color: #667781; font-size: 12px; padding: 5px 12px; margin: 8px 0; }
 /* Quote block on top of a bubble (sender name + quoted text).
    FIX (2026-12-02): the quoted text used to be single-line nowrap and got
    CUT at the right edge. It now wraps (up to 3 lines) and never clips. */
@@ -334,15 +341,22 @@ body {
 
 /* Media messages: size label + Download button, voice player, typing dots */
 .media-meta { display: flex; align-items: center; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
-.media-size { font-size: 11px; color: #667781; background: rgba(0,0,0,.08); border-radius: 6px; padding: 2px 6px; }
+.media-size { font-size: 11px; color: var(--muted); background: rgba(0,0,0,.08); border-radius: 6px; padding: 2px 6px; }
 .msg-dl-btn { background: rgba(0,0,0,.12); border: 1px solid rgba(0,0,0,.15); color: var(--wa-dark); border-radius: 8px; padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer; }
 .msg-dl-btn:disabled { opacity: .7; }
-.msg-media-ph { background: rgba(0,0,0,.08); border-radius: 8px; padding: 18px 12px; text-align: center; font-size: 14px; line-height: 1.6; }
+/* Not-yet-downloaded photo/video: a compact WhatsApp-style tile (fixed
+   height, big download circle in the middle, tap the tile to download) —
+   NOT a tall text block + a separate Download button row. */
+.msg-media-ph { background: rgba(0,0,0,.16); border-radius: 8px; padding: 12px; text-align: center; font-size: 14px; line-height: 1.6; min-height: 180px; width: 250px; max-width: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; cursor: pointer; color: var(--text); }
+.msg-media-ph .ph-dl { width: 52px; height: 52px; border-radius: 50%; background: rgba(0,0,0,.4); color: #fff; display: flex; align-items: center; justify-content: center; border: 2px solid rgba(255,255,255,.85); flex: 0 0 auto; }
+.msg-media-ph .ph-dl .ic { width: 24px; height: 24px; }
+.msg-media-ph .ph-label { font-weight: 600; font-size: 14px; }
+.msg-media-ph .hint { font-size: 12px; }
 .voice-player { display: flex; align-items: center; gap: 8px; min-width: 220px; }
 .voice-play { width: 36px; height: 36px; flex: 0 0 auto; border-radius: 50%; border: none; background: var(--wa-teal); color: #fff; font-size: 15px; cursor: pointer; }
 .voice-track { flex: 1; height: 6px; background: rgba(0,0,0,.15); border-radius: 3px; cursor: pointer; min-width: 80px; }
 .voice-fill { height: 100%; width: 0%; background: var(--wa-teal); border-radius: 3px; }
-.voice-time { font-size: 11px; color: #667781; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.voice-time { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .voice-player + .msg-audio { display: none; }
 .preview-sizes { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
 .size-row { display: flex; justify-content: space-between; align-items: center; font-size: 13px; color: var(--muted); background: var(--panel); border-radius: 8px; padding: 8px 10px; }
@@ -431,7 +445,7 @@ body {
 .profile-tabs{display:flex;gap:0;border-bottom:1px solid var(--wa-border);margin:8px 0 0}
 .profile-tabs button{flex:1;background:none;border:0;padding:10px 0;font-size:15px;color:#667781;cursor:pointer;border-bottom:2px solid transparent}
 .profile-tabs button.active{color:#111b21;font-weight:600;border-bottom-color:var(--wa-green)}
-.profile-desc{padding:10px 16px;font-size:14px;color:#111b21}
+.profile-desc{padding:10px 16px;font-size:14px;color:var(--text)}
 .profile-desc p{margin:0;white-space:pre-wrap;word-break:break-word}
 .member-row{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid #f0f2f5;cursor:pointer}
 .member-row .avatar{width:40px;height:40px;font-size:15px}
@@ -439,8 +453,8 @@ body {
 .sheet-list{max-height:50vh;overflow-y:auto}
 .sheet-list .chat-row{padding:8px 4px}
 .starred-row{padding:10px 4px;border-bottom:1px solid #f0f2f5;cursor:pointer}
-.starred-row .s-body{font-size:14px;color:#111b21}
-.starred-row .s-meta{font-size:12px;color:#667781}
+.starred-row .s-body{font-size:14px;color:var(--text)}
+.starred-row .s-meta{font-size:12px;color:var(--muted)}
 .dp-cam{position:relative;margin-top:-28px;margin-left:110px;background:var(--wa-green);color:#fff;border:0;border-radius:50%;width:44px;height:44px;font-size:20px;cursor:pointer}
 .avatar.ownp{width:150px;height:150px;font-size:56px;margin:0 auto}
 .profile-hero{position:relative;text-align:center}
@@ -451,7 +465,7 @@ body {
 body.dark { color-scheme: dark; background: #111b21; color: #e9edef;
   --bg: #111b21; --bg2: #0b141a; --panel: #202c33; --panel2: #2a3942;
   --text: #e9edef; --muted: #8696a0; --accent: #00a884; --accent2: #25d366;
-  --border: #222d34; --bubble-out: #005c4b; --bubble-in: #202c33; --chat-bg: #0b141a; }
+  --border: #222d34; --wa-border: #222d34; --bubble-out: #005c4b; --bubble-in: #202c33; --chat-bg: #0b141a; }
 body.dark #topbar, body.dark .thread-head, body.dark .sel-bar, body.dark .profile-head,
 body.dark #tabs, body.dark .composer { background: #1f2c34; }
 body.dark .brand-name { color: #e9edef; }
@@ -490,6 +504,25 @@ body.dark .tab.active { color: #e9edef; }
 body.dark .tab.active .tab-ico { background: #2a3942; }
 body.dark .thread-body { background-color: #0b141a; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cg fill='none' stroke='%23ffffff' stroke-width='1' opacity='0.05'%3E%3Ccircle cx='20' cy='20' r='8'/%3E%3Cpath d='M60 10 l6 10 l10 2 -7 7 2 10 -9 -5 -9 5 2 -10 -7 -7 10 -2z'/%3E%3Ccircle cx='100' cy='60' r='5'/%3E%3Cpath d='M15 90 q10 -12 20 0'/%3E%3Ccircle cx='70' cy='100' r='7'/%3E%3C/g%3E%3C/svg%3E"); }
 body.dark .thread-typing { background: #0b141a; }
+/* ---- Dark contrast audit (2026-12-02): every one of these was a dark
+   colour on a dark surface — dark-green/teal/grey text on dark bubbles,
+   black text on dark background, or light text on a light chip. All now
+   use bright WhatsApp-dark values. ---- */
+body.dark .msg-dl-btn { color: #a8d8c8; background: rgba(255,255,255,.12); border-color: rgba(255,255,255,.2); }
+body.dark .msg-doc, body.dark .msg-link { color: #53bdeb; }
+body.dark .msg .msg-sender { color: #00a884; }
+body.dark .reply-preview .rp-name { color: #00a884; }
+body.dark .thread-typing { color: #00a884; }
+body.dark .link-btn { color: #00a884; }
+body.dark .notify-explain .ok { color: #00a884; }
+body.dark .call-contact-chip { background: #202c33; border-color: #2a3942; }
+body.dark .rec-label { color: #ff8a80; }
+body.dark .profile-row .pr-toggle { background: #374045; }
+body.dark .voice-track { background: rgba(255,255,255,.22); }
+body.dark .msg .view-once { color: #ffd75e; }
+body.dark .msg-media-ph { background: rgba(0,0,0,.35); }
+body.dark .date-sep { background: #182229; color: #8696a0; box-shadow: 0 1px 1px rgba(0,0,0,.4); }
+body.dark input::placeholder, body.dark textarea::placeholder { color: #8696a0; }
 body.dark .profile-section { border-top-color: #0b141a; }
 body.dark .profile-tabs button { color: #8696a0; }
 body.dark .profile-tabs button.active { color: #e9edef; border-bottom-color: #00a884; }

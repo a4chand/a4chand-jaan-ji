@@ -1057,8 +1057,7 @@
       if (day && day !== lastDay) {
         lastDay = day;
         var sep = document.createElement("div");
-        sep.className = "date-sep";
-        sep.style.cssText = "align-self:center;background:#fff;border-radius:8px;box-shadow:0 1px 1px rgba(0,0,0,.12);color:#667781;font-size:12px;padding:5px 12px;margin:8px 0;";
+        sep.className = "date-sep"; // colours from .date-sep in style.css (theme-aware)
         var dd = new Date(m.createdAt), now = new Date();
         var y = new Date(now); y.setDate(now.getDate() - 1);
         sep.textContent = dd.toDateString() === now.toDateString() ? "Today" : dd.toDateString() === y.toDateString() ? "Yesterday" : MONTHS[dd.getMonth()] + " " + dd.getDate() + ", " + dd.getFullYear();
@@ -1132,6 +1131,16 @@
     if (m.body && String(m.body).indexOf(".") > 0) return m.body;
     try { return decodeURIComponent(String(m.mediaUrl || "").split("/").pop() || "") || (m.body || "Document"); } catch (e) { return m.body || "Document"; }
   }
+  // Caption of a photo/video message — WITHOUT a caption there is NO caption
+  // row at all (WhatsApp shows only the image). Defensive: older messages
+  // were sent with the file name as the body (send bug, fixed 2026-12-02),
+  // so a body that is exactly the uploaded file's name is NOT a caption.
+  function captionTextOf(m) {
+    var b = (m.body || "").trim();
+    if (!b) return "";
+    try { var fn = decodeURIComponent(String(m.mediaUrl || "").split("/").pop() || ""); if (fn && b === fn) return ""; } catch (e) {}
+    return b;
+  }
   function fileExt(name) { var parts = String(name || "").split("."); var ext = parts.length > 1 ? parts.pop() : ""; return ext.length > 0 && ext.length <= 5 ? ext.toUpperCase() : "FILE"; }
   function fileCardHtml(m) {
     var name = fileNameOf(m);
@@ -1171,25 +1180,29 @@
       if (m.mediaUrl) {
         var src = mediaBlobCache[m.id] || m.mediaUrl;
         if (mediaBlobCache[m.id] || autoDlEnabled("image")) {
-          inner += '<div class="msg-media-wrap" data-viewer-src="' + esc(src) + '" data-viewer-kind="image" data-viewer-cap="' + esc(m.body || "") + '"><img class="msg-media" src="' + esc(src) + '" alt="" /></div>';
+          // Downloaded: just the image (WhatsApp shows no Download row
+          // once the photo is in the chat — the viewer has Save).
+          inner += '<div class="msg-media-wrap" data-viewer-src="' + esc(src) + '" data-viewer-kind="image" data-viewer-cap="' + esc(captionTextOf(m)) + '"><img class="msg-media" src="' + esc(src) + '" alt="" /></div>';
         } else {
-          inner += '<div class="msg-media-ph" data-kind="image">' + svgIcon("image") + " Photo " + mediaSizeLabel(m) + '<br /><span class="hint">Tap Download to load it</span></div>';
+          // Not downloaded yet: compact WhatsApp-style tile (tap it to
+          // download) — no separate size + Download button row.
+          inner += '<div class="msg-media-ph" data-kind="image" data-dl="' + esc(m.mediaUrl || "") + '" data-name="' + esc(fileNameOf(m)) + '"><span class="ph-dl">' + svgIcon("download") + '</span><span class="ph-label">Photo' + (m.mediaSize != null ? " · " + esc(fmtMB(Number(m.mediaSize))) : "") + '</span><span class="hint dl-status">Tap to download</span></div>';
         }
-        inner += '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "Download") + "</div>";
       } else inner = svgIcon("image") + " Photo";
-      inner += (m.body ? '<span class="msg-cap">' + linkify(m.body) + "</span>" : "") + (m.viewOnce ? ' <span class="view-once">(view once)</span>' : "");
+      var capI = captionTextOf(m);
+      inner += (capI ? '<span class="msg-cap">' + linkify(capI) + "</span>" : "") + (m.viewOnce ? ' <span class="view-once">(view once)</span>' : "");
     }
     else if (mt === "video") {
       if (m.mediaUrl) {
         var vsrc = mediaBlobCache[m.id] || m.mediaUrl;
         if (mediaBlobCache[m.id]) {
-          inner += '<div class="video-thumb" data-viewer-src="' + esc(vsrc) + '" data-viewer-kind="video" data-viewer-cap="' + esc(m.body || "") + '"><span class="play-badge">' + svgIcon("play") + '</span><span class="vid-dur">' + esc(fmtDur(m.durationSec || 0)) + "</span></div>";
+          inner += '<div class="video-thumb" data-viewer-src="' + esc(vsrc) + '" data-viewer-kind="video" data-viewer-cap="' + esc(captionTextOf(m)) + '"><span class="play-badge">' + svgIcon("play") + '</span><span class="vid-dur">' + esc(fmtDur(m.durationSec || 0)) + "</span></div>";
         } else {
-          inner += '<div class="msg-media-ph" data-kind="video">' + svgIcon("video") + " Video " + mediaSizeLabel(m) + '<br /><span class="hint dl-status">Tap Download to load it</span></div>';
+          inner += '<div class="msg-media-ph" data-kind="video" data-dl="' + esc(m.mediaUrl || "") + '" data-name="' + esc(fileNameOf(m)) + '"><span class="ph-dl">' + svgIcon("download") + '</span><span class="ph-label">Video' + (m.mediaSize != null ? " · " + esc(fmtMB(Number(m.mediaSize))) : "") + '</span><span class="hint dl-status">Tap to download</span></div>';
         }
-        inner += '<div class="media-meta">' + mediaSizeLabel(m) + dlButtonHtml(m, "Download") + "</div>";
       } else inner = svgIcon("video") + " Video";
-      inner += (m.body ? '<span class="msg-cap">' + linkify(m.body) + "</span>" : "") + (m.viewOnce ? ' <span class="view-once">(view once)</span>' : "");
+      var capV = captionTextOf(m);
+      inner += (capV ? '<span class="msg-cap">' + linkify(capV) + "</span>" : "") + (m.viewOnce ? ' <span class="view-once">(view once)</span>' : "");
     }
     else if (mt === "audio" || mt === "voice") {
       var audioUrl = m.mediaUrl || "";
@@ -1472,20 +1485,28 @@
       var name = btn.getAttribute("data-name") || "media";
       if (!url || btn.disabled) return Promise.resolve(null);
       btn.disabled = true;
+      // The placeholder TILE is itself the download button now: never
+      // overwrite its inner HTML (that would wipe the download circle) —
+      // write progress into its .dl-status line instead. A plain
+      // Download button keeps the old textContent behaviour.
+      var isTile = !!(btn.classList && btn.classList.contains("msg-media-ph"));
       var orig = btn.textContent;
-      btn.textContent = "Downloading… 0%";
+      var setLabel = function (t) {
+        if (isTile) { var s = node.querySelector(".dl-status"); if (s) s.textContent = t; }
+        else btn.textContent = t;
+      };
+      setLabel("Downloading… 0%");
       var total = (m.mediaSize != null) ? Number(m.mediaSize) : 0;
       return downloadWithProgress(url, function (loaded, tot) {
         var t = tot || total;
-        btn.textContent = t > 0
+        setLabel(t > 0
           ? "Downloading… " + fmtMB(loaded) + " / " + fmtMB(t) + " · " + Math.round((loaded / t) * 100) + "%"
-          : "Downloading… " + fmtMB(loaded);
-        var st = node.querySelector(".dl-status");
-        if (st) st.textContent = btn.textContent;
+          : "Downloading… " + fmtMB(loaded));
       }).then(function (blob) {
-        btn.disabled = false; btn.textContent = orig;
+        btn.disabled = false;
+        if (!isTile) btn.textContent = orig;
         var st2 = node.querySelector(".dl-status");
-        if (st2) st2.textContent = "Downloaded ✓ — tap play";
+        if (st2) st2.textContent = "Downloaded ✓ — tap to view";
         var ph = node.querySelector(".msg-media-ph");
         if (ph) {
           var kind = ph.getAttribute("data-kind");
@@ -1504,7 +1525,8 @@
         triggerBlobDownload(blob, name);
         return blob;
       }).catch(function () {
-        btn.disabled = false; btn.textContent = orig;
+        btn.disabled = false;
+        if (!isTile) btn.textContent = orig;
         var st3 = node.querySelector(".dl-status");
         if (st3) st3.textContent = "Download failed — try again";
         return null;
@@ -2596,7 +2618,7 @@
       var rt2 = replyTarget ? replyTarget.id : null;
       clearReply();
       sendMessage(c, {
-        body: caption || file.name,
+        body: caption || "",
         mediaType: kind,
         mediaUrl: up.url,
         mediaSize: up.size || fileToSend.size,

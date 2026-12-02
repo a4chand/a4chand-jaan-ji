@@ -12,6 +12,13 @@
 <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
+<script>
+/* Paint dark BEFORE first paint: dark is the default theme, and the
+   .dark class is otherwise only added by app.js after load — without
+   this the page (and the overscroll / status-bar area behind it) flashes
+   white on every open. Reads any saved appearance (light stays light). */
+try { var __dark = true; for (var __i = 0; __i < localStorage.length; __i++) { var __k = localStorage.key(__i); if (__k && /:appearance$/.test(__k)) { try { var __a = JSON.parse(localStorage.getItem(__k) || "{}"); if (__a && __a.theme === "light") __dark = false; } catch (e) {} } } if (__dark) document.body.classList.add("dark"); } catch (e) {}
+</script>
 <div id="app">
   <!-- Login-first gate: no separate Chat V2 login, uses the panel session -->
   <div id="login-gate" class="gate hidden">
