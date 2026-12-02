@@ -1101,6 +1101,8 @@
     var e = esc(txt || "");
     e = e.replace(URL_RE, function (u) { return '<a class="msg-link" href="' + u + '" target="_blank" rel="noopener">' + u + "</a>"; });
     e = e.replace(PHONE_RE, function (all, pre, num) { return pre + '<a class="msg-link" href="tel:' + num.replace(/[- ]/g, "") + '">' + num + "</a>"; });
+    // Multi-line messages (2026-12-02): keep line breaks in bubbles.
+    e = e.replace(/\n/g, "<br>");
     return e;
   }
   function firstUrl(txt) { var m = String(txt || "").match(/https?:\/\/[^\s<]+/); return m ? m[0] : null; }
@@ -1833,6 +1835,7 @@
     var c = state.openConv; if (!c) return;
     var inp = $("composer-input"); var text = inp.value.trim(); if (!text) return;
     inp.value = "";
+    autoGrowComposer();
     updateComposerToggle();
     publishTyping("none"); // sent: the "typing..." indicator clears at once
     // Optimistic bubble (status "sent" = single grey tick) then re-fetch for the real tick.
@@ -1850,6 +1853,15 @@
     var hasText = $("composer-input").value.trim().length > 0;
     $("btn-send").classList.toggle("hidden", !hasText);
     $("btn-voice").classList.toggle("hidden", hasText);
+  }
+  // Multi-line auto-grow composer (2026-12-02): the textarea grows as lines
+  // fill, up to ~5 lines (105px), then scrolls inside — WhatsApp-style.
+  function autoGrowComposer() {
+    var inp = $("composer-input"); if (!inp) return;
+    inp.style.height = "auto";
+    var max = 105;
+    inp.style.height = Math.min(inp.scrollHeight, max) + "px";
+    inp.style.overflowY = inp.scrollHeight > max ? "auto" : "hidden";
   }
 
   // ---------- polling: notifications (system only) + conversations (15s) ----------
@@ -2450,6 +2462,7 @@
   function insertEmoji(e) {
     if (window.__reactMode) { window.__reactMode = false; hideSheets(); selReact(e); return; }
     var inp = $("composer-input"); inp.value += e; inp.focus();
+    autoGrowComposer();
     updateComposerToggle();
     if (!$("emoji-sheet").classList.contains("hidden")) hideSheets();
   }
@@ -3348,7 +3361,7 @@
       var at = new Date($("schedule-datetime").value).getTime();
       if (!at || at <= Date.now()) { showModal("Schedule message", "<p>Pick a future date and time.</p>", "OK"); return; }
       scheduleSend({ convId: c.id, body: body, replyTo: replyTarget ? replyTarget.id : null, at: at });
-      $("composer-input").value = ""; updateComposerToggle(); clearReply(); hideSheets();
+      $("composer-input").value = ""; autoGrowComposer(); updateComposerToggle(); clearReply(); hideSheets();
     });
     // Mic button: tap = record with the bar (Stop & send / Cancel);
     // HOLD (350ms) = record while held, release sends; slide left = cancel.
@@ -3369,8 +3382,21 @@
       bv.addEventListener("pointercancel", function () { clearTimeout(holdTimer); });
     })();
     $("voice-rec-lock").addEventListener("click", function () { voiceLocked = true; $("voice-rec-status").textContent = "Locked — tap Stop & send when done."; });
-    $("composer-input").addEventListener("keydown", function (e) { if (e.key === "Enter") sendText(); });
+    $("composer-input").addEventListener("keydown", function (e) {
+      if (e.key === "Enter") {
+        // WhatsApp-style: Enter = new line, never send. Send only via the
+        // green send button (or the send long-press menu).
+        e.preventDefault();
+        var inp = $("composer-input");
+        var s = inp.selectionStart == null ? inp.value.length : inp.selectionStart;
+        var en = inp.selectionEnd == null ? inp.value.length : inp.selectionEnd;
+        inp.value = inp.value.slice(0, s) + "\n" + inp.value.slice(en);
+        inp.selectionStart = inp.selectionEnd = s + 1;
+        autoGrowComposer(); updateComposerToggle();
+      }
+    });
     $("composer-input").addEventListener("input", function () {
+      autoGrowComposer();
       updateComposerToggle();
       // Typing indicator: publish while there is text, clear when emptied.
       if ($("composer-input").value.trim().length > 0) { publishTyping("typing"); publishTypingIdle(); }
