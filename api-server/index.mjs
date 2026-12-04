@@ -73231,7 +73231,7 @@ var autoEditorCampaigns_default = (() => {
             songTitle: camp.songTitle || (camp.brief && camp.brief.songTitle) || "",
             hashtags: (camp.brief && camp.brief.hashtags) || [],
             tags: (camp.brief && camp.brief.tags) || [],
-            items: (camp.items || []).map((it) => ({ index: it.index ?? 0, status: it.status, title: it.title || "", captionBlock: it.captionBlock || "", output: it.output || null, music: it.music || null, sourceName: it.sourceName || "", durationSeconds: it.durationSeconds ?? null, audioApplied: !!it.audioApplied, audioNote: it.audioNote || "", error: it.error || "", mixedFrom: it.mixedFrom || [] }))
+            items: (camp.items || []).map((it) => ({ index: it.index ?? 0, status: it.status, title: it.title || "", captionBlock: it.captionBlock || "", output: it.output || null, outputSize: it.outputSize ?? null, music: it.music || null, sourceName: it.sourceName || "", durationSeconds: it.durationSeconds ?? null, audioApplied: !!it.audioApplied, audioNote: it.audioNote || "", error: it.error || "", mixedFrom: it.mixedFrom || [] }))
           };
         }
       } catch {
@@ -73305,6 +73305,7 @@ function autoEditorVideoList(camp) {
     index: x.index ?? 0,
     status: x.status,
     output: String(x.output).replace(/^\/outputs\//, "/auto-editor-app/outputs/"),
+    outputSize: x.outputSize ?? null,
     durationSeconds: x.durationSeconds ?? null,
     title: x.title || "",
     captionBlock: x.captionBlock || "",

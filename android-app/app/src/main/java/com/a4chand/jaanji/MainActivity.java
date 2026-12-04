@@ -2,9 +2,17 @@ package com.a4chand.jaanji;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.DownloadManager;
+import android.app.Notification;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.ContentValues;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.net.Uri;
@@ -30,10 +38,14 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * A4CHAND Jaan ji — thin WebView wrapper around the live panel website
@@ -65,13 +77,15 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> fileChooserCallback;
     private Uri cameraPhotoUri;
     // Pending download held while WRITE_EXTERNAL_STORAGE is asked on
-    // Android 8/9 (API <= 28) — DownloadManager needs it there.
+    // Android 8/9 (API <= 28) — the in-app downloader writes to the
+    // public Downloads folder itself there.
     private static final int REQ_DOWNLOAD_PERMISSION = 1003;
     private String pendingDownloadUrl;
-    private String pendingDownloadUserAgent;
     private String pendingDownloadDisposition;
     private String pendingDownloadMimeType;
-    private long pendingDownloadLength;
+    private String pendingDownloadSuggestedName;
+    // Notification ids for completed downloads (tap opens the file).
+    private static final AtomicInteger DOWNLOAD_NOTIF_ID = new AtomicInteger(10000);
 
     /** Lets the web app push its login token straight to native storage. */
     public class PanelBridge {
@@ -138,12 +152,31 @@ public class MainActivity extends Activity {
     /**
      * Blob-download bridge: the WebView fires DownloadListener with a
      * blob: URL for in-page generated files (e.g. Chat V2 media "Save"),
-     * which DownloadManager cannot fetch. The page converts the blob to
+     * which no download manager can fetch. The page converts the blob to
      * base64 and hands it here; we write it to the public Downloads
      * folder so EVERY download in the app works the same way, no
      * exceptions.
+     *
+     * downloadUrl() is the deterministic path for the panel's own
+     * <a download> buttons (Editors APK, Storage videos): the injected
+     * LINK_INTERCEPT_JS catches those clicks in the page and calls this
+     * directly, so the download does not depend on which WebView hook
+     * (shouldOverrideUrlLoading vs DownloadListener) a given Android
+     * version fires for a download-attribute link. The native hooks
+     * stay as fallback for anything the page script misses.
      */
     public class DownloadBridge {
+        @JavascriptInterface
+        public void downloadUrl(final String url, final String suggestedName) {
+            if (url == null || url.isEmpty()) return;
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    downloadFileAuthenticated(url, "A4CHAND-Jaanji", null, null, suggestedName);
+                }
+            });
+        }
+
         @JavascriptInterface
         public void saveBase64File(final String fileName, final String base64, final String mimeType) {
             // Empty payload means the in-page fetch failed — don't write
@@ -162,9 +195,10 @@ public class MainActivity extends Activity {
             new Thread(new Runnable() {
                 @Override
                 public void run() {
-                    boolean ok = writeBase64ToDownloads(fileName, base64, mimeType);
-                    final boolean done = ok;
+                    final Uri saved = writeBase64ToDownloads(fileName, base64, mimeType);
+                    final boolean done = saved != null;
                     final String name = fileName;
+                    final String mime = mimeType;
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
@@ -172,6 +206,7 @@ public class MainActivity extends Activity {
                                     done ? "Download ho gaya: " + name
                                             : "Download fail ho gaya, dobara try karein.",
                                     Toast.LENGTH_LONG).show();
+                            if (done) notifyDownloadComplete(name, saved, mime);
                         }
                     });
                 }
@@ -179,7 +214,8 @@ public class MainActivity extends Activity {
         }
     }
 
-    private boolean writeBase64ToDownloads(String fileName, String base64, String mimeType) {
+    /** Writes already-decoded bytes to Downloads; returns the saved Uri, or null on failure. */
+    private Uri writeBase64ToDownloads(String fileName, String base64, String mimeType) {
         try {
             byte[] data = android.util.Base64.decode(base64, android.util.Base64.DEFAULT);
             String name = (fileName == null || fileName.isEmpty())
@@ -187,36 +223,116 @@ public class MainActivity extends Activity {
             String mime = (mimeType == null || mimeType.isEmpty())
                     ? "application/octet-stream" : mimeType;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                android.content.ContentValues cv = new android.content.ContentValues();
+                ContentValues cv = new ContentValues();
                 cv.put(MediaStore.Downloads.DISPLAY_NAME, name);
                 cv.put(MediaStore.Downloads.MIME_TYPE, mime);
                 cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
                 Uri uri = getContentResolver().insert(
                         MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
-                if (uri == null) return false;
-                java.io.OutputStream os = getContentResolver().openOutputStream(uri);
-                if (os == null) return false;
+                if (uri == null) return null;
+                OutputStream os = getContentResolver().openOutputStream(uri);
+                if (os == null) return null;
                 os.write(data);
                 os.close();
-                return true;
+                return uri;
             } else {
                 java.io.File dir = Environment.getExternalStoragePublicDirectory(
                         Environment.DIRECTORY_DOWNLOADS);
                 if (!dir.exists()) dir.mkdirs();
-                java.io.File file = new java.io.File(dir, name);
+                java.io.File file = uniqueDownloadFile(dir, name);
                 java.io.FileOutputStream fos = new java.io.FileOutputStream(file);
                 fos.write(data);
                 fos.close();
-                return true;
+                return Uri.fromFile(file);
             }
         } catch (Exception e) {
-            return false;
+            return null;
         }
+    }
+
+    /** Same name free nahi hai to "name (1).ext", "name (2).ext" ... deta hai. */
+    private static java.io.File uniqueDownloadFile(java.io.File dir, String name) {
+        java.io.File file = new java.io.File(dir, name);
+        if (!file.exists()) return file;
+        int dot = name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name;
+        String ext = dot > 0 ? name.substring(dot) : "";
+        int n = 1;
+        while (file.exists()) {
+            file = new java.io.File(dir, base + " (" + n + ")" + ext);
+            n++;
+        }
+        return file;
+    }
+
+    /**
+     * NOTIF-404 GUARD (2026-12-03, 1.14): purana Chat (V1) section panel
+     * se remove ho chuka hai, is liye "/chat" ab SPA 404 dikhata hai.
+     * 1.13 ne NAYI notifications ka URL theek kar diya tha, lekin shade
+     * mein pehle se padi PURANI notifications apna purana "/chat"
+     * PendingIntent lekar baithi rehti hain — nayi APK install karne ke
+     * baad bhi un par tap karne se 404 aata hai. Is liye koi bhi "/chat"
+     * URL (intent extra, deep link, ya in-page navigation) yahan
+     * "/chat-v2/index.html" mein badal diya jata hai — 404 ab kisi bhi
+     * raaste se nahi aa sakta. "/chat-v2..." ko haath nahi lagta.
+     * Pure string logic hai, JVM test (RoutingTest) se cover hai.
+     */
+    static String normalizeOpenUrl(String url) {
+        if (url == null || url.isEmpty()) return url;
+        // Same-origin /chat path dhoondo: scheme+host ke baad ka hissa.
+        int schemeEnd = url.indexOf("://");
+        String afterHost = url;
+        String prefix = "";
+        if (schemeEnd >= 0) {
+            int slash = url.indexOf('/', schemeEnd + 3);
+            if (slash < 0) return url; // sirf host, koi path nahi
+            prefix = url.substring(0, slash);
+            afterHost = url.substring(slash);
+        } else if (!url.startsWith("/")) {
+            return url; // relative URL nahi, kuch aur hai
+        }
+        // Path nikaalo (query/fragment alag rakho, discard karte hain).
+        int q = afterHost.indexOf('?');
+        int h = afterHost.indexOf('#');
+        int end = afterHost.length();
+        if (q >= 0) end = Math.min(end, q);
+        if (h >= 0) end = Math.min(end, h);
+        String path = afterHost.substring(0, end);
+        boolean isOldChat = "/chat".equals(path) || path.startsWith("/chat/");
+        if (!isOldChat) return url;
+        return prefix + "/chat-v2/index.html";
+    }
+
+    /**
+     * STALE-NOTIFICATION PURGE (2026-12-03, 1.14): APK upgrade hote hi
+     * shade mein padi purani notifications (jin ke PendingIntent abhi
+     * bhi "/chat" kholte hain) ek dafa saaf kar di jati hain, taaki user
+     * galti se bhi kisi mari hui notification par tap na kare. Sirf
+     * version badalne par chalta hai — har launch par nahi, taaki is
+     * version ki unread notifications barkarar rahen.
+     */
+    private void purgeStaleNotificationsOnUpgrade() {
+        try {
+            int current = getPackageManager()
+                    .getPackageInfo(getPackageName(), 0).versionCode;
+            android.content.SharedPreferences prefs =
+                    getSharedPreferences(Config.PREFS, MODE_PRIVATE);
+            int last = prefs.getInt("last_version_code", -1);
+            if (last != -1 && last != current) {
+                NotificationManager nm = (NotificationManager)
+                        getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) nm.cancelAll();
+            }
+            if (last != current) {
+                prefs.edit().putInt("last_version_code", current).apply();
+            }
+        } catch (Exception ignored) { }
     }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        purgeStaleNotificationsOnUpgrade();
         webView = new WebView(this);
         setContentView(webView);
         WebSettings s = webView.getSettings();
@@ -343,10 +459,17 @@ public class MainActivity extends Activity {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
+                // NOTIF-404 GUARD: purana /chat kahin se bhi aaye (stale
+                // intent, deep link, in-page link) -> Chat V2 kholo.
+                String fixed = normalizeOpenUrl(uri.toString());
+                if (!fixed.equals(uri.toString())) {
+                    view.loadUrl(fixed);
+                    return true;
+                }
                 // Upload downloads (e.g. Editors "Download APK") are
-                // intercepted here — see downloadUploadFile().
-                if (isDownloadableUpload(uri)) {
-                    downloadUploadFile(uri.toString());
+                // intercepted here — see isDownloadableFile().
+                if (isDownloadableFile(uri)) {
+                    downloadFileAuthenticated(uri.toString(), "A4CHAND-Jaanji", null, null, null);
                     return true;
                 }
                 return handleExternalLink(uri);
@@ -355,9 +478,14 @@ public class MainActivity extends Activity {
             @Override
             @SuppressWarnings("deprecation")
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
+                String fixed = normalizeOpenUrl(url);
+                if (!fixed.equals(url)) {
+                    view.loadUrl(fixed);
+                    return true;
+                }
                 Uri uri = Uri.parse(url);
-                if (isDownloadableUpload(uri)) {
-                    downloadUploadFile(url);
+                if (isDownloadableFile(uri)) {
+                    downloadFileAuthenticated(url, "A4CHAND-Jaanji", null, null, null);
                     return true;
                 }
                 return handleExternalLink(uri);
@@ -371,16 +499,14 @@ public class MainActivity extends Activity {
                 syncSecureFlag();
             }
         });
-        // DOWNLOAD FIX (2026-12-02): this app previously had NO
-        // DownloadListener at all, so tapping "Download APK" in Editors &
-        // Updates (or any download link) did literally nothing. Now every
-        // download goes through Android's DownloadManager: the file lands
-        // in the public Downloads folder with a system notification, and
-        // the user gets a toast that the download started. This is
-        // universal — ANY download from ANY section (APK, file, image,
-        // video, document) takes this path; blob: downloads go through
-        // the A4DownloadBridge instead (DownloadManager can't fetch
-        // blob: URLs).
+        // DOWNLOAD (2026-12-04, 1.16): har download in-app fetch se
+        // hota hai (dekho downloadFileAuthenticated) — DownloadManager
+        // ko URL dena band kar diya, kyunke wahi root cause tha: us ka
+        // apna alag process hota hai, Bearer token nahi bhejta, aur
+        // kuch phones (Infinix/XOS waghera) par us ki queue khamoshi
+        // se atak jati hai — toast "shuru ho gaya" dikha kar file kabhi
+        // Downloads mein nahi aati. Blob: downloads pehle ki tarah
+        // A4DownloadBridge se likhe jate hain.
         webView.setDownloadListener(new DownloadListener() {
             @Override
             public void onDownloadStart(String url, String userAgent,
@@ -388,7 +514,7 @@ public class MainActivity extends Activity {
                 if (url != null && url.startsWith("blob:")) {
                     downloadBlob(url, contentDisposition, mimetype);
                 } else {
-                    startDownload(url, userAgent, contentDisposition, mimetype, contentLength);
+                    downloadFileAuthenticated(url, userAgent, contentDisposition, mimetype, null);
                 }
             }
         });
@@ -397,7 +523,7 @@ public class MainActivity extends Activity {
         String openUrl = getIntent() != null
                 ? getIntent().getStringExtra(EXTRA_OPEN_URL) : null;
         if (openUrl != null && !openUrl.isEmpty()) {
-            webView.loadUrl(openUrl);
+            webView.loadUrl(normalizeOpenUrl(openUrl));
         } else if (BACKEND_URL != null && !BACKEND_URL.isEmpty()) {
             webView.loadUrl(BACKEND_URL);
         } else {
@@ -412,7 +538,7 @@ public class MainActivity extends Activity {
         if (intent != null && webView != null) {
             String openUrl = intent.getStringExtra(EXTRA_OPEN_URL);
             if (openUrl != null && !openUrl.isEmpty()) {
-                webView.loadUrl(openUrl);
+                webView.loadUrl(normalizeOpenUrl(openUrl));
             }
         }
     }
@@ -460,11 +586,14 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * EXTERNAL LINKS (2026-12-02): universal — ANY link/website that is
-     * not the panel's own domain opens OUTSIDE the app with Android's app
-     * chooser ("kis app mein kholna hai" — Chrome, browser, YouTube...).
-     * The panel's own pages stay inside the WebView. Returns true when
-     * the URL was handled here (WebView must not load it).
+     * EXTERNAL LINKS (2026-12-02, chooser 2026-12-04): ANY http(s) link
+     * that is not the panel's own domain shows a 3-option chooser:
+     * "Open in Chrome" / "Open in app browser" (WebView mein hi khule)
+     * / "Copy link". The panel's own pages stay inside the WebView
+     * (no chooser). tel:/mailto:/geo:/intent: links still go out
+     * through the system app chooser — WebView un ko khol nahi sakta.
+     * Returns true when the URL was handled here (WebView must not
+     * load it).
      */
     private boolean handleExternalLink(Uri uri) {
         if (uri == null) return false;
@@ -477,8 +606,13 @@ public class MainActivity extends Activity {
                         || host == null || host.isEmpty())) {
             return false;
         }
-        // Everything else (any website, tel:, mailto:, geo:, intent:...)
-        // goes out through the system app chooser.
+        // Web links -> 3-option chooser (Chrome / in-app / copy).
+        if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme)) {
+            showLinkChooser(uri);
+            return true;
+        }
+        // Everything else (tel:, mailto:, geo:, intent:...) goes out
+        // through the system app chooser.
         try {
             Intent intent = new Intent(Intent.ACTION_VIEW, uri);
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -493,6 +627,63 @@ public class MainActivity extends Activity {
         return true;
     }
 
+    /** "Open in Chrome" / "Open in app browser" / "Copy link" chooser. */
+    private void showLinkChooser(final Uri uri) {
+        try {
+            final String url = uri.toString();
+            final String[] options = {"Open in Chrome", "Open in app browser", "Copy link"};
+            new AlertDialog.Builder(this)
+                    .setTitle("Link kaise kholna hai?")
+                    .setItems(options, new DialogInterface.OnClickListener() {
+                        @Override
+                        public void onClick(DialogInterface dialog, int which) {
+                            if (which == 0) {
+                                openInChrome(uri);
+                            } else if (which == 1) {
+                                if (webView != null) webView.loadUrl(url);
+                            } else {
+                                ClipboardManager cm = (ClipboardManager)
+                                        getSystemService(Context.CLIPBOARD_SERVICE);
+                                if (cm != null) {
+                                    cm.setPrimaryClip(ClipData.newPlainText("link", url));
+                                    Toast.makeText(MainActivity.this,
+                                            "Link copy ho gaya.", Toast.LENGTH_SHORT).show();
+                                }
+                            }
+                        }
+                    })
+                    .setNegativeButton("Cancel", null)
+                    .show();
+        } catch (Exception e) {
+            // Dialog na khul sake to purana system chooser fallback.
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(Intent.createChooser(intent, "Kis app mein kholna hai?"));
+            } catch (Exception ignored) { }
+        }
+    }
+
+    /** Chrome mein kholo; Chrome na ho to kisi bhi browser ka chooser. */
+    private void openInChrome(Uri uri) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+            intent.setPackage("com.android.chrome");
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (ActivityNotFoundException e) {
+            try {
+                Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(Intent.createChooser(intent, "Kis app mein kholna hai?"));
+            } catch (Exception ignored) {
+                Toast.makeText(this, "Browser nahi mila.", Toast.LENGTH_LONG).show();
+            }
+        } catch (Exception e) {
+            Toast.makeText(this, "Link nahi khul saka.", Toast.LENGTH_LONG).show();
+        }
+    }
+
     /**
      * LINK INTERCEPTION (2026-12-03): WebView NEVER calls
      * shouldOverrideUrlLoading for target="_blank" links or
@@ -503,6 +694,13 @@ public class MainActivity extends Activity {
      *  - a capture-phase click listener catches _blank anchors and
      *    routes them (external -> chooser via openExternal, internal
      *    -> same-tab navigation);
+     *  - the same listener catches the panel's own <a download>
+     *    buttons (Editors APK, Storage videos) FIRST and hands them
+     *    straight to A4DownloadBridge.downloadUrl — this is the
+     *    deterministic download path (1.16): it does not depend on
+     *    which WebView hook a given Android version fires for a
+     *    download-attribute link, and preventDefault stops the
+     *    navigation so the native hooks cannot double-download;
      *  - window.open is overridden the same way (Chat V2's "Open in
      *    Chrome" uses it; its return value is unused there, so null
      *    is safe);
@@ -527,6 +725,10 @@ public class MainActivity extends Activity {
             + "document.addEventListener('click',function(e){"
             + "var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;"
             + "if(!a)return;var t=a.getAttribute('target');"
+            + "if(a.hasAttribute('download')&&!isExt(a.href)&&!isSpecial(a.href)){"
+            + "e.preventDefault();e.stopPropagation();"
+            + "try{window.A4DownloadBridge.downloadUrl(a.href,a.getAttribute('download')||'');}"
+            + "catch(e2){window.location.href=a.href;}return;}"
             + "if(t&&t.toLowerCase()==='_blank'){e.preventDefault();e.stopPropagation();route(a.href);}"
             + "},true);"
             + "var _open=window.open;"
@@ -547,66 +749,234 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Is this navigation a download of a panel-uploaded file
-     * (Editors & Updates APKs, slot files, ...)? Only same-origin
-     * /uploads/ links with a file extension are treated as downloads
-     * — videos (.mp4/.webm/.mov) are excluded so they keep playing
-     * inline, and <img> icons never reach here (subresources).
+     * Is this navigation a download of a panel file? Same-origin only:
+     *  - /uploads/* (Editors & Updates APKs, slot files, images, docs,
+     *    videos) with a known file extension;
+     *  - /auto-editor-app/outputs/* (Storage videos) with a video
+     *    extension.
+     * Videos are included on purpose: a <video> element's own playback
+     * never reaches shouldOverrideUrlLoading (subresource), so a
+     * main-frame navigation to a video URL is always a user tap on a
+     * download/play link — and a tap on the panel's Download button
+     * must download, not just play inline. Pure (host, path) logic so
+     * the JVM test can cover it without an Android runtime.
      */
-    private boolean isDownloadableUpload(Uri uri) {
-        if (uri == null) return false;
-        if (!"money-is-everything.up.railway.app".equalsIgnoreCase(uri.getHost())) return false;
-        String path = uri.getPath();
-        if (path == null || !path.startsWith("/uploads/")) return false;
+    static boolean isDownloadableFile(String host, String path) {
+        if (host == null || path == null) return false;
+        if (!"money-is-everything.up.railway.app".equalsIgnoreCase(host)) return false;
         String lower = path.toLowerCase(Locale.ROOT);
-        return lower.endsWith(".apk") || lower.endsWith(".zip") || lower.endsWith(".pdf")
-                || lower.endsWith(".doc") || lower.endsWith(".docx")
-                || lower.endsWith(".xls") || lower.endsWith(".xlsx")
-                || lower.endsWith(".txt") || lower.endsWith(".png")
-                || lower.endsWith(".jpg") || lower.endsWith(".jpeg")
-                || lower.endsWith(".webp");
+        if (lower.startsWith("/uploads/")) {
+            return lower.endsWith(".apk") || lower.endsWith(".zip") || lower.endsWith(".pdf")
+                    || lower.endsWith(".doc") || lower.endsWith(".docx")
+                    || lower.endsWith(".xls") || lower.endsWith(".xlsx")
+                    || lower.endsWith(".txt") || lower.endsWith(".png")
+                    || lower.endsWith(".jpg") || lower.endsWith(".jpeg")
+                    || lower.endsWith(".webp")
+                    || lower.endsWith(".mp4") || lower.endsWith(".webm")
+                    || lower.endsWith(".mov");
+        }
+        if (lower.startsWith("/auto-editor-app/outputs/")) {
+            return lower.endsWith(".mp4") || lower.endsWith(".webm")
+                    || lower.endsWith(".mov");
+        }
+        return false;
+    }
+
+    private boolean isDownloadableFile(Uri uri) {
+        if (uri == null) return false;
+        return isDownloadableFile(uri.getHost(), uri.getPath());
+    }
+
+    /** Same-origin panel download path? (Used for the SPA-fallback check.) */
+    private static boolean isPanelDownloadPath(String url) {
+        try {
+            Uri uri = Uri.parse(url);
+            String host = uri.getHost();
+            String path = uri.getPath();
+            if (host == null || path == null) return false;
+            if (!"money-is-everything.up.railway.app".equalsIgnoreCase(host)) return false;
+            return path.startsWith("/uploads/") || path.startsWith("/auto-editor-app/outputs/");
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     /**
-     * UPLOAD-DOWNLOAD FIX (2026-12-02): why "Download APK" did nothing
-     * even with a DownloadListener — the button is a plain
-     * <a href="/uploads/x.apk" download>. If the file was wiped from
-     * the server's ephemeral disk (Railway redeploy), server.mjs
-     * answers ANY missing path with the SPA index.html (HTTP 200,
-     * text/html). The WebView then just re-renders the app in place
-     * — no DownloadListener, no error, bilkul kuch nahi hota. So this
-     * method first checks the file with a 1-byte Range request: real
-     * file -> DownloadManager; SPA fallback (text/html) -> clear toast
-     * that the file is gone and the admin must re-upload it; anything
-     * else -> clear error toast. Never downloads HTML garbage as .apk.
+     * File name from a Content-Disposition header ("attachment;
+     * filename=\"x.mp4\"" or filename=x.mp4, incl. RFC 5987
+     * filename*=UTF-8''...). Returns null when there is none, so the
+     * caller falls back to the suggested name / URL guessing. Pure
+     * string logic — covered by the JVM test.
      */
-    private void downloadUploadFile(final String url) {
+    static String fileNameFromDisposition(String disposition, String fallback) {
+        if (disposition != null) {
+            String lower = disposition.toLowerCase(Locale.ROOT);
+            int star = lower.indexOf("filename*=");
+            if (star >= 0) {
+                String v = disposition.substring(star + "filename*=".length()).trim();
+                int pct = v.indexOf("''");
+                if (pct >= 0) v = v.substring(pct + 2);
+                v = stripDispositionQuotes(v);
+                if (!v.isEmpty()) return decodePercent(v);
+            }
+            int i = lower.indexOf("filename=");
+            if (i >= 0) {
+                String v = stripDispositionQuotes(
+                        disposition.substring(i + "filename=".length()).trim());
+                // Cut off at the next parameter ("; ...").
+                int semi = v.indexOf(';');
+                if (semi >= 0) v = v.substring(0, semi).trim();
+                if (!v.isEmpty()) return v;
+            }
+        }
+        return fallback;
+    }
+
+    private static String stripDispositionQuotes(String v) {
+        v = v.trim();
+        if (v.length() >= 2 && v.startsWith("\"") && v.endsWith("\"")) {
+            v = v.substring(1, v.length() - 1);
+        }
+        return v;
+    }
+
+    private static String decodePercent(String v) {
+        try {
+            return java.net.URLDecoder.decode(v, "UTF-8");
+        } catch (Exception e) {
+            return v;
+        }
+    }
+
+    /**
+     * UNIVERSAL DOWNLOAD (2026-12-04, 1.16 — replaces the 2026-12-02
+     * DownloadManager path).
+     *
+     * ROOT CAUSES (user report: "NOTHING downloads" — Editors APKs and
+     * Storage videos):
+     *  1. Every download used to be handed to Android's DownloadManager
+     *     (enqueueDownload). DownloadManager runs as a separate system
+     *     process with its own network stack: it got the URL + cookies
+     *     only — never the panel's Bearer token — and the app had zero
+     *     visibility into the result. On several OEM ROMs (Infinix/XOS
+     *     included) its queue silently stalls when its background work
+     *     is restricted: the app already toasted "Download shuru ho
+     *     gaya", but no file ever lands in Downloads and no system
+     *     notification appears. That is exactly the reported symptom.
+     *  2. Storage videos never reached any download code at all:
+     *     isDownloadableUpload only matched /uploads/, so a tap on
+     *     /auto-editor-app/outputs/*.mp4 fell through to plain WebView
+     *     navigation, relying on the editor's Content-Disposition:
+     *     attachment header surviving the proxy AND on WebView firing
+     *     DownloadListener instead of playing the video inline.
+     *  3. A download-attribute (<a download>) tap does not reliably
+     *     reach shouldOverrideUrlLoading on every Android version, so
+     *     the native hooks alone were never a complete net.
+     *
+     * The fix: the app now fetches the file ITSELF on a background
+     * thread (HttpURLConnection, streaming 8 KB at a time — no base64,
+     * no whole-file-in-memory, so 10–50 MB videos are fine) and writes
+     * it straight into the public Downloads folder via MediaStore
+     * (Android 10+) or the public dir (older). The request carries the
+     * WebView cookies AND the panel Bearer token from ApiClient (the
+     * token bridged from localStorage), so authenticated files work
+     * too. The app knows the real outcome: success -> "Download ho
+     * gaya" toast + a system notification (tap opens the file); the
+     * SPA fallback (missing file -> server answers index.html 200
+     * text/html) and 404/401/network failures each get their own
+     * clear toast instead of silent nothing. Three entry points feed
+     * this one method so no tap can slip through: the injected page
+     * script (A4DownloadBridge.downloadUrl, deterministic), the
+     * shouldOverrideUrlLoading intercept, and DownloadListener.
+     */
+    private void downloadFileAuthenticated(final String url, final String userAgent,
+            final String contentDisposition, final String mimetype,
+            final String suggestedName) {
+        if (url == null || url.isEmpty()) {
+            Toast.makeText(this, "Download link khaali hai.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        // Android 8/9 need WRITE_EXTERNAL_STORAGE to write the public
+        // Downloads folder directly.
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P
+                && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                        != PackageManager.PERMISSION_GRANTED) {
+            pendingDownloadUrl = url;
+            pendingDownloadDisposition = contentDisposition;
+            pendingDownloadMimeType = mimetype;
+            pendingDownloadSuggestedName = suggestedName;
+            requestPermissions(
+                    new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE},
+                    REQ_DOWNLOAD_PERMISSION);
+            return;
+        }
+        runAuthenticatedDownload(url, userAgent, contentDisposition, mimetype, suggestedName);
+    }
+
+    private void runAuthenticatedDownload(final String url, final String userAgent,
+            final String contentDisposition, final String mimetype,
+            final String suggestedName) {
+        final String startName = (suggestedName != null && !suggestedName.isEmpty())
+                ? suggestedName : URLUtil.guessFileName(url, contentDisposition, mimetype);
+        Toast.makeText(this, "Download shuru ho gaya: " + startName,
+                Toast.LENGTH_LONG).show();
         new Thread(new Runnable() {
             @Override
             public void run() {
-                String problem = null;
-                String mime = null;
-                long length = 0;
+                String problem = null; // "missing" | "denied" | "network" | "write" | "server:NNN"
+                String mime = mimetype;
+                String fileName = startName;
+                Uri savedUri = null;
                 HttpURLConnection conn = null;
                 try {
                     conn = (HttpURLConnection) new URL(url).openConnection();
                     conn.setRequestMethod("GET");
-                    conn.setRequestProperty("Range", "bytes=0-0");
-                    conn.setConnectTimeout(10000);
-                    conn.setReadTimeout(10000);
+                    conn.setInstanceFollowRedirects(true);
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(60000);
+                    conn.setRequestProperty("User-Agent",
+                            userAgent != null ? userAgent : "A4CHAND-Jaanji");
                     String cookie = CookieManager.getInstance().getCookie(url);
                     if (cookie != null && !cookie.isEmpty()) {
                         conn.setRequestProperty("Cookie", cookie);
                     }
+                    // Bearer token: panel auth lives in localStorage, so
+                    // DownloadManager could never send it — this fetch can.
+                    String token = ApiClient.token(MainActivity.this);
+                    if (token != null && !token.isEmpty()) {
+                        conn.setRequestProperty("Authorization", "Bearer " + token);
+                    }
                     conn.connect();
                     int code = conn.getResponseCode();
-                    mime = conn.getContentType();
-                    length = conn.getContentLengthLong();
-                    if (code != 200 && code != 206) {
-                        problem = "server:" + code;
-                    } else if (mime != null && mime.toLowerCase(Locale.ROOT).contains("text/html")) {
-                        // SPA fallback = file is gone from the server.
+                    String contentType = conn.getContentType();
+                    if (contentType != null && !contentType.isEmpty()) {
+                        mime = contentType.split(";", 2)[0].trim();
+                    }
+                    if (code == 401 || code == 403) {
+                        problem = "denied";
+                    } else if (code == 404) {
                         problem = "missing";
+                    } else if (code < 200 || code >= 300) {
+                        problem = "server:" + code;
+                    } else if (contentType != null
+                            && contentType.toLowerCase(Locale.ROOT).contains("text/html")
+                            && isPanelDownloadPath(url)) {
+                        // SPA fallback = file is gone from the server
+                        // (Railway redeploy wipes ephemeral-disk files).
+                        problem = "missing";
+                    }
+                    if (problem == null) {
+                        String disp = conn.getHeaderField("Content-Disposition");
+                        String fromHeader = fileNameFromDisposition(disp, null);
+                        if (fromHeader != null && !fromHeader.isEmpty()) {
+                            fileName = fromHeader;
+                        } else if (suggestedName != null && !suggestedName.isEmpty()) {
+                            fileName = suggestedName;
+                        } else {
+                            fileName = URLUtil.guessFileName(url, contentDisposition, mime);
+                        }
+                        savedUri = streamToDownloads(fileName, mime, conn.getInputStream());
+                        if (savedUri == null) problem = "write";
                     }
                 } catch (Exception e) {
                     problem = "network";
@@ -614,20 +984,32 @@ public class MainActivity extends Activity {
                     if (conn != null) conn.disconnect();
                 }
                 final String err = problem;
+                final String name = fileName;
                 final String type = mime;
-                final long len = length;
+                final Uri saved = savedUri;
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
                         if (err == null) {
-                            startDownload(url, "A4CHAND-Jaanji", null, type, len);
+                            Toast.makeText(MainActivity.this,
+                                    "Download ho gaya: " + name,
+                                    Toast.LENGTH_LONG).show();
+                            notifyDownloadComplete(name, saved, type);
                         } else if ("missing".equals(err)) {
                             Toast.makeText(MainActivity.this,
                                     "Ye file server par nahi mili — admin ko dobara upload karni hogi.",
                                     Toast.LENGTH_LONG).show();
+                        } else if ("denied".equals(err)) {
+                            Toast.makeText(MainActivity.this,
+                                    "Login khatam ho gaya hai — dobara login karein, phir download karein.",
+                                    Toast.LENGTH_LONG).show();
                         } else if ("network".equals(err)) {
                             Toast.makeText(MainActivity.this,
                                     "Internet/server se connect nahi ho saka — dobara try karein.",
+                                    Toast.LENGTH_LONG).show();
+                        } else if ("write".equals(err)) {
+                            Toast.makeText(MainActivity.this,
+                                    "File save nahi ho saki — phone storage check karein.",
                                     Toast.LENGTH_LONG).show();
                         } else {
                             Toast.makeText(MainActivity.this,
@@ -640,63 +1022,98 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    /**
-     * UNIVERSAL DOWNLOAD (2026-12-02): any http(s) download from any
-     * section of the app — APK, file, image, video, document — goes
-     * through DownloadManager into the public Downloads folder, with a
-     * system notification and a toast. The panel's login cookie is
-     * attached so protected files (e.g. admin-uploaded APKs) download
-     * while logged in.
-     */
-    private void startDownload(String url, String userAgent,
-            String contentDisposition, String mimetype, long contentLength) {
-        if (url == null || url.isEmpty()) {
-            Toast.makeText(this, "Download link khaali hai.", Toast.LENGTH_LONG).show();
-            return;
+    /** Streams the response body into the public Downloads folder. Returns the saved Uri, or null. */
+    private Uri streamToDownloads(String fileName, String mimeType, InputStream in) {
+        if (in == null) return null;
+        String name = (fileName == null || fileName.isEmpty())
+                ? "a4chand_" + System.currentTimeMillis() : fileName;
+        String mime = (mimeType == null || mimeType.isEmpty())
+                ? "application/octet-stream" : mimeType;
+        Uri uri = null;
+        OutputStream os = null;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContentValues cv = new ContentValues();
+                cv.put(MediaStore.Downloads.DISPLAY_NAME, name);
+                cv.put(MediaStore.Downloads.MIME_TYPE, mime);
+                cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                cv.put(MediaStore.Downloads.IS_PENDING, 1);
+                uri = getContentResolver().insert(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                if (uri == null) return null;
+                os = getContentResolver().openOutputStream(uri);
+                if (os == null) return null;
+                copyStream(in, os);
+                os.close();
+                os = null;
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.Downloads.IS_PENDING, 0);
+                getContentResolver().update(uri, done, null, null);
+                return uri;
+            } else {
+                java.io.File dir = Environment.getExternalStoragePublicDirectory(
+                        Environment.DIRECTORY_DOWNLOADS);
+                if (!dir.exists()) dir.mkdirs();
+                java.io.File file = uniqueDownloadFile(dir, name);
+                os = new java.io.FileOutputStream(file);
+                copyStream(in, os);
+                os.close();
+                os = null;
+                return Uri.fromFile(file);
+            }
+        } catch (Exception e) {
+            try {
+                if (os != null) os.close();
+            } catch (Exception ignored) { }
+            try {
+                if (uri != null) getContentResolver().delete(uri, null, null);
+            } catch (Exception ignored) { }
+            return null;
+        } finally {
+            try {
+                in.close();
+            } catch (Exception ignored) { }
         }
-        // Android 8/9 need WRITE_EXTERNAL_STORAGE for DownloadManager.
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P
-                && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                        != PackageManager.PERMISSION_GRANTED) {
-            pendingDownloadUrl = url;
-            pendingDownloadUserAgent = userAgent;
-            pendingDownloadDisposition = contentDisposition;
-            pendingDownloadMimeType = mimetype;
-            pendingDownloadLength = contentLength;
-            requestPermissions(
-                    new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE},
-                    REQ_DOWNLOAD_PERMISSION);
-            return;
-        }
-        enqueueDownload(url, userAgent, contentDisposition, mimetype);
     }
 
-    private void enqueueDownload(String url, String userAgent,
-            String contentDisposition, String mimetype) {
-        try {
-            String fileName = URLUtil.guessFileName(url, contentDisposition, mimetype);
-            DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
-            req.setMimeType(mimetype);
-            req.addRequestHeader("User-Agent",
-                    userAgent != null ? userAgent : "A4CHAND-Jaanji");
-            String cookie = CookieManager.getInstance().getCookie(url);
-            if (cookie != null && !cookie.isEmpty()) {
-                req.addRequestHeader("Cookie", cookie);
-            }
-            req.setTitle(fileName);
-            req.setDescription("A4CHAND Jaan ji se download ho raha hai");
-            req.setNotificationVisibility(
-                    DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-            req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
-            req.allowScanningByMediaScanner();
-            DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
-            dm.enqueue(req);
-            Toast.makeText(this, "Download shuru ho gaya: " + fileName,
-                    Toast.LENGTH_LONG).show();
-        } catch (Exception e) {
-            Toast.makeText(this, "Download shuru nahi ho saka, dobara try karein.",
-                    Toast.LENGTH_LONG).show();
+    private static void copyStream(InputStream in, OutputStream os) throws IOException {
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) != -1) {
+            os.write(buf, 0, n);
         }
+        os.flush();
+    }
+
+    /** Completion notification for a finished download — tap opens the file (or the Downloads list). */
+    private void notifyDownloadComplete(String fileName, Uri fileUri, String mimeType) {
+        try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+            Intent view;
+            if (fileUri != null && "content".equals(fileUri.getScheme())) {
+                view = new Intent(Intent.ACTION_VIEW);
+                view.setDataAndType(fileUri,
+                        mimeType != null ? mimeType : "application/octet-stream");
+                view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        | Intent.FLAG_ACTIVITY_NEW_TASK);
+            } else {
+                view = new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS);
+                view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            }
+            int id = DOWNLOAD_NOTIF_ID.incrementAndGet();
+            PendingIntent pi = PendingIntent.getActivity(this, id, view,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            Notification n = new Notification.Builder(this, PanelApp.CHANNEL_DOWNLOADS)
+                    .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                    .setContentTitle("Download ho gaya: " + fileName)
+                    .setContentText("Downloads folder mein save ho gaya — kholne ke liye tap karein.")
+                    .setContentIntent(pi)
+                    .setAutoCancel(true)
+                    .build();
+            NotificationManager nm =
+                    (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.notify(id, n);
+        } catch (Exception ignored) { }
     }
 
     /** Fetch a blob: URL in-page, hand the bytes to the DownloadBridge. */
@@ -762,17 +1179,18 @@ public class MainActivity extends Activity {
             // Held download (Android 8/9): storage granted -> start it.
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED
                     && pendingDownloadUrl != null) {
-                enqueueDownload(pendingDownloadUrl, pendingDownloadUserAgent,
-                        pendingDownloadDisposition, pendingDownloadMimeType);
+                runAuthenticatedDownload(pendingDownloadUrl, "A4CHAND-Jaanji",
+                        pendingDownloadDisposition, pendingDownloadMimeType,
+                        pendingDownloadSuggestedName);
             } else {
                 Toast.makeText(this,
                         "Storage permission ke baghair download nahi ho sakta.",
                         Toast.LENGTH_LONG).show();
             }
             pendingDownloadUrl = null;
-            pendingDownloadUserAgent = null;
             pendingDownloadDisposition = null;
             pendingDownloadMimeType = null;
+            pendingDownloadSuggestedName = null;
             return;
         }
         if (requestCode == REQ_PERMISSIONS && pendingPermissionRequest != null) {

@@ -17,7 +17,8 @@ import android.os.Build;
  *
  * Channels: messages (high, new chats), calls (high, ringtone),
  * admin (default, admin/slots/editors/draft-order updates),
- * service (low, the quiet persistent foreground-service notice).
+ * service (low, the quiet persistent foreground-service notice),
+ * downloads (default, completed file downloads — tap to open).
  *
  * No Firebase/FCM is bundled: there is no google-services.json — only
  * the user can create that from his own Google account (see the build
@@ -30,6 +31,7 @@ public class PanelApp extends Application {
     public static final String CHANNEL_CALLS = "a4chand_jaanji_calls";
     public static final String CHANNEL_ADMIN = "a4chand_jaanji_admin";
     public static final String CHANNEL_SERVICE = "a4chand_jaanji_service";
+    public static final String CHANNEL_DOWNLOADS = "a4chand_jaanji_downloads";
 
     @Override
     public void onCreate() {
@@ -75,5 +77,9 @@ public class PanelApp extends Application {
                 "Background service", NotificationManager.IMPORTANCE_LOW);
         svc.setDescription("Keeps message notifications working in the background");
         nm.createNotificationChannel(svc);
+        NotificationChannel dl = new NotificationChannel(CHANNEL_DOWNLOADS,
+                "Downloads", NotificationManager.IMPORTANCE_DEFAULT);
+        dl.setDescription("Completed file downloads (tap to open the file)");
+        nm.createNotificationChannel(dl);
     }
 }
