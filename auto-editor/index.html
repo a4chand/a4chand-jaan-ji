@@ -567,8 +567,19 @@ $('cmpSave').onclick = async () => {
   try {
     // Full editor-mirror detail: fetch the live campaign so the brief's audios
     // + every form field are stored with the campaign (old saves only had settings).
+    // NEVER let this block the save: while a video is rendering the editor can
+    // be slow to answer, and a hung save hits the Railway proxy timeout
+    // ("Application failed to respond"). 4s max — then save with the form
+    // values + brief already in memory; Storage backfills live values from
+    // the editor when the campaign is opened.
     let live = null;
-    try { const lr = await fetch('/api/campaigns/' + cmpCurrent.campaignId); if (lr.ok) live = await lr.json(); } catch (e) {}
+    try {
+      const lr = await Promise.race([
+        fetch('/api/campaigns/' + cmpCurrent.campaignId),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('live fetch timeout')), 4000))
+      ]);
+      if (lr.ok) live = await lr.json();
+    } catch (e) {}
     const editTypes = (live && live.editTypes) || (cmpBrief && cmpBrief.editTypes ? cmpBrief.editTypes.map(e => e.title || '') : []);
     const editTypeIndex = Number($('cmpEditType').value) || 0;
     const payload = { editorCampaignId: cmpCurrent.campaignId, name: cmpCurrent.name || cmpCurrent.briefName || 'Campaign',
@@ -597,6 +608,82 @@ $('cmpSave').onclick = async () => {
     $('cmpSaveStatus').innerHTML = '✅ Storage mein save ho gaya — "<b>' + esc(j.name || '') + '</b>". Nayi campaign shuru kar sakte ho.';
   } catch (e) { $('cmpSave').disabled = false; $('cmpSaveStatus').innerHTML = '<span class="err">Save error: ' + esc(e.message) + '</span>'; }
 };
+
+// ---------- Open from Storage: load a saved campaign back into this editor ----------
+// Storage's Open button stores the saved campaign in localStorage ('a4s_open_campaign')
+// and navigates here. Fill the exact same form with the saved (edited) values,
+// show the saved brief, and re-attach live polling so the campaign's videos
+// show below exactly like after a fresh Campaign Start.
+(function loadSavedCampaign(){
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem('a4s_open_campaign') || 'null'); } catch (e) {}
+  if (!saved) return;
+  try { localStorage.removeItem('a4s_open_campaign'); } catch (e) {}
+  const st = saved.settings || {};
+  const lv = saved.liveDetail || {};
+  const setVal = (id, v) => { const el = $(id); if (el && v !== undefined && v !== null && v !== '') el.value = v; };
+  setVal('cmpName', saved.name);
+  setVal('cmpBriefUrl', saved.briefUrl);
+  setVal('cmpDriveUrl', st.driveUrl || lv.driveUrl);
+  setVal('cmpSourceUrl', st.sourceUrl || lv.sourceUrl);
+  setVal('cmpCount', st.count);
+  setVal('cmpStart', st.startSecond != null ? st.startSecond : lv.startSecond);
+  setVal('cmpMin', st.minDuration != null ? st.minDuration : lv.minDuration);
+  setVal('cmpMax', st.maxDuration != null ? st.maxDuration : lv.maxDuration);
+  setVal('cmpSearchQuery', st.searchQuery || lv.searchQuery);
+  if (st.platform && ['Instagram', 'TikTok'].includes(st.platform)) $('cmpPlatform').value = st.platform;
+  if (st.contentType) $('cmpContentType').value = st.contentType;
+  if (st.template !== undefined && st.template !== null) $('cmpTemplate').value = st.template || '';
+  // Brief (saved): audios / artist / song / hashtags — no network needed.
+  const audios = (st.audios && st.audios.length ? st.audios : (lv.audios || []));
+  const editTitles = (lv.editTypes && lv.editTypes.length ? lv.editTypes : (st.editType ? [st.editType] : []));
+  cmpBrief = {
+    name: saved.briefName || saved.name || 'Campaign',
+    artist: st.artist || lv.artist || '',
+    songTitle: st.songTitle || lv.songTitle || '',
+    hashtags: lv.hashtags || [],
+    tags: lv.tags || [],
+    audios: audios,
+    editTypes: editTitles.map(t => ({ title: t })),
+    driveUrl: st.driveUrl || lv.driveUrl || ''
+  };
+  cmpBriefId = null;
+  const sel = $('cmpEditType');
+  sel.innerHTML = '';
+  (editTitles.length ? editTitles : ['Auto']).forEach((t, i) => { const o = document.createElement('option'); o.value = i; o.textContent = t || ('Edit Type ' + (i + 1)); sel.appendChild(o); });
+  const eti = (st.editTypeIndex != null ? st.editTypeIndex : (lv.editTypeIndex || 0));
+  sel.value = String(Math.max(0, Math.min(Math.max(editTitles.length - 1, 0), eti || 0)));
+  const fmtW = s2 => { s2 = Math.max(0, Math.round(Number(s2) || 0)); const m = Math.floor(s2 / 60), r = s2 % 60; return m > 0 ? (m + ' minute ' + r + ' second') : (r + ' second'); };
+  const audHtml = audios.map(a => esc(a.platform) + ': <a href="' + esc(a.url) + '" target="_blank" rel="noopener" style="color:#22d3ee">' + esc(a.title || 'audio') + '</a> — start: <b>' + fmtW(a.startSeconds) + ' se</b>').join('<br>');
+  $('cmpBriefBox').style.display = 'block';
+  $('cmpBriefBox').innerHTML = '<b style="color:#fff">' + esc(cmpBrief.name) + '</b>' +
+    (cmpBrief.artist ? '<br>Artist: <b>' + esc(cmpBrief.artist) + '</b>' : '') + (cmpBrief.songTitle ? ' — ' + esc(cmpBrief.songTitle) : '') +
+    (cmpBrief.hashtags.length ? '<br>Hashtags: <b>' + esc(cmpBrief.hashtags.join(' ')) + '</b>' : '') +
+    (cmpBrief.tags.length ? '<br>Tags: <b>' + esc(cmpBrief.tags.join(' ')) + '</b>' : '') +
+    (audHtml ? '<br><br><b>Official Audio:</b><br>' + audHtml : '') +
+    '<br><br><span class="hint">Storage se load hua — saved (edited) values. Fresh brief chahiye to upar Read Brief dabao.</span>';
+  $('cmpBriefStatus').innerHTML = '✅ Saved campaign load ho gayi — values edit karke dobara Campaign Start ya Save to Storage dabao.';
+  // Re-attach live polling so this campaign's videos show below, exactly
+  // like after a fresh start. Works only while the editor still has it.
+  const ecid = saved.editorCampaignId;
+  if (ecid) {
+    cmpCurrent = { campaignId: ecid, name: saved.name || '', briefName: saved.briefName || '', count: Number(st.count) || 0 };
+    $('cmpSave').style.display = 'block'; $('cmpSave').disabled = false;
+    $('cmpStatus').textContent = 'Campaign load ho raha hai…';
+    const timer = setInterval(async () => {
+      try {
+        const cr = await fetch('/api/campaigns/' + ecid);
+        if (!cr.ok) { clearInterval(timer); cmpTimer = null; $('cmpStatus').textContent = 'Editor mein is campaign ka record nahi mila (restart/redeploy ho gaya hoga) — form upar saved values se bhara hai, Campaign Start se dobara chalao.'; return; }
+        const camp = await cr.json();
+        const done = (camp.items || []).filter(x => x.status === 'done').length;
+        $('cmpStatus').textContent = 'Status: ' + camp.status + ' — ' + done + '/' + camp.count + ' videos ready' + (camp.sourceCount ? ' (folder mein kul ' + camp.sourceCount + ' videos mili)' : '');
+        renderCampaign(camp);
+        if (camp.status === 'done' || camp.status === 'error' || camp.status === 'partial') { clearInterval(timer); cmpTimer = null; $('cmpGo').disabled = false; if (camp.error) $('cmpStatus').innerHTML += '<br><span class="err">' + esc(camp.error) + '</span>'; }
+      } catch (e) {}
+    }, 3000);
+    cmpTimer = timer;
+  }
+})();
 
 </script>
 </body>

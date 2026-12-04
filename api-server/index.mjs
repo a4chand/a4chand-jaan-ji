@@ -73177,15 +73177,18 @@ var autoEditorCampaigns_default = (() => {
         notified: false,
         error: ""
       }).returning();
+      // Respond FIRST, then fan the save notification out in the background.
+      // The notification used to be awaited before responding — any slowdown
+      // there (cold DB, push fan-out) delayed the save itself, and on Railway
+      // a slow save hits the proxy timeout ("Application failed to respond").
+      // The row is already committed, so the client gets 201 immediately.
+      res.status(201).json(toPublicCampaign(row));
       // Notify the owner on SAVE too (user asked: notification on save as well
       // as on completion). No actorUser here — notifyPanelUsers excludes the
       // actor, and the owner IS the recipient. Never breaks the save.
-      try {
-        await notifyPanelUsers({ section: "auto-editors", kind: "campaign-saved", title: `💾 "${name}" Storage mein save ho gayi — videos ready hote hi batayenge.`, body: `Campaign "${name}" save ho gayi — Storage mein dekho.`, itemName: name, refType: "auto_editor_campaign", refId: row.id, dedupeKey: `autoeditor-saved:${row.id}`, recipientIds: [user.id] });
-      } catch (notifyErr) {
+      notifyPanelUsers({ section: "auto-editors", kind: "campaign-saved", title: `💾 "${name}" Storage mein save ho gayi — videos ready hote hi batayenge.`, body: `Campaign "${name}" save ho gayi — Storage mein dekho.`, itemName: name, refType: "auto_editor_campaign", refId: row.id, dedupeKey: `autoeditor-saved:${row.id}`, recipientIds: [user.id] }).catch((notifyErr) => {
         logger.warn({ err: notifyErr }, "Auto Editor save notification failed (save itself succeeded)");
-      }
-      res.status(201).json(toPublicCampaign(row));
+      });
     } catch (err) {
       logger.error({ err }, "Failed to save auto editor campaign");
       res.status(500).json({ error: "Could not save campaign" });
@@ -73226,7 +73229,9 @@ var autoEditorCampaigns_default = (() => {
             editType: ((camp.editTypes || [])[camp.editTypeIndex || 0]) || "",
             artist: camp.artist || (camp.brief && camp.brief.artist) || "",
             songTitle: camp.songTitle || (camp.brief && camp.brief.songTitle) || "",
-            items: (camp.items || []).map((it) => ({ index: it.index ?? 0, status: it.status, title: it.title || "", captionBlock: it.captionBlock || "", output: it.output || null, music: it.music || null }))
+            hashtags: (camp.brief && camp.brief.hashtags) || [],
+            tags: (camp.brief && camp.brief.tags) || [],
+            items: (camp.items || []).map((it) => ({ index: it.index ?? 0, status: it.status, title: it.title || "", captionBlock: it.captionBlock || "", output: it.output || null, music: it.music || null, sourceName: it.sourceName || "", durationSeconds: it.durationSeconds ?? null, audioApplied: !!it.audioApplied, audioNote: it.audioNote || "", error: it.error || "", mixedFrom: it.mixedFrom || [] }))
           };
         }
       } catch {
@@ -73304,7 +73309,11 @@ function autoEditorVideoList(camp) {
     title: x.title || "",
     captionBlock: x.captionBlock || "",
     sourceName: x.sourceName || "",
-    music: x.music || null
+    music: x.music || null,
+    audioApplied: !!x.audioApplied,
+    audioNote: x.audioNote || "",
+    error: x.error || "",
+    mixedFrom: x.mixedFrom || []
   }));
 }
 async function fetchEditorCampaign(editorId) {

@@ -871,7 +871,7 @@ async function runJob(job, inputPath) {
     args.push('-i', inputPath);
     if (replaceAudio) { const aStart = Math.max(0, job.replaceAudioStart || 0); if (aStart > 0) args.push('-ss', aStart.toFixed(2)); args.push('-i', job.replaceAudioPath); }
     if (sfxPath) args.push('-i', sfxPath);
-    args.push('-filter_complex', fc, ...maps, '-t', effDur.toFixed(2), '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20');
+    args.push('-filter_complex', fc, ...maps, '-t', effDur.toFixed(2), '-c:v', 'libx264', '-threads', '2', '-preset', 'veryfast', '-crf', '20');
     if (job.bitrateCap) args.push('-maxrate', job.bitrateCap, '-bufsize', '16M');
     if (audioMap) args.push('-c:a', 'aac', '-b:a', '160k');
     args.push('-movflags', '+faststart', outPath);
@@ -886,7 +886,7 @@ async function runJob(job, inputPath) {
           const ofc = `[1:v]fade=t=in:st=0:d=0.3:alpha=1[tp];[0:v][tp]overlay=x=0:y='main_h*0.07+30*(1-min(n/12\\,1))':enable='between(t\\,0\\,2.6)'[v]`;
           const oargs = ['-y', '-i', outPath, '-loop', '1', '-t', '3', '-i', png, '-filter_complex', ofc, '-map', '[v]'];
           if (audioMap) oargs.push('-map', '0:a', '-c:a', 'copy');
-          oargs.push('-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20');
+          oargs.push('-c:v', 'libx264', '-threads', '2', '-preset', 'veryfast', '-crf', '20');
           if (job.bitrateCap) oargs.push('-maxrate', job.bitrateCap, '-bufsize', '16M');
           oargs.push('-movflags', '+faststart', tmpOut);
           await run('ffmpeg', oargs);
@@ -1102,7 +1102,7 @@ async function mixSources(parts, tag) {
   const inter = parts.map((_, j) => `[v${j}][a${j}]`).join('');
   const fc = filters.join(';') + ';' + inter + `concat=n=${parts.length}:v=1:a=1[v][a]`;
   const out = path.join(TMP, 'mix-' + tag + '.mp4');
-  await run('ffmpeg', ['-y', ...inputs, '-filter_complex', fc, '-map', '[v]', '-map', '[a]', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', out]);
+  await run('ffmpeg', ['-y', ...inputs, '-filter_complex', fc, '-map', '[v]', '-map', '[a]', '-c:v', 'libx264', '-threads', '2', '-preset', 'veryfast', '-crf', '20', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart', out]);
   return out;
 }
 // V5: Dropbox source (file link -> direct download; folder link -> zip of the folder)
