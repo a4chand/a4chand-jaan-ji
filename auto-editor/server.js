@@ -46,6 +46,16 @@ const FONT = FONT_CANDIDATES.find(f => { try { return fs.existsSync(f); } catch 
 let FFMPEG_OK = false;
 execFile('ffmpeg', ['-version'], e => { FFMPEG_OK = !e; });
 
+// Aakhri hifazat (Railway resilience): kisi async rasta mein pakdi na jaane
+// wali ghalti poora editor process na maar de — warna beech wali saari
+// campaigns khatam aur /auto-editor-app/* 502 ho jata hai jab tak panel
+// dobara start na ho. Error log karo, process ko zinda rakho; jis
+// campaign/job mein ghalti aayi wo apni try/catch se fail hogi. (Agar error
+// waqai fatal ho — jese memory khatam — to process phir bhi mar sakta hai;
+// us ke liye server.mjs mein auto-respawn hai.)
+process.on('uncaughtException', (e) => { console.error('Auto Editor uncaughtException:', (e && e.stack) || e); });
+process.on('unhandledRejection', (e) => { console.error('Auto Editor unhandledRejection:', (e && e.stack) || e); });
+
 // ---------------- V3: caption fonts (name -> file, resolved on this machine) ----------------
 const FONT_FILES = {
   'dejavu-sans': ['/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf', '/System/Library/Fonts/Supplemental/Arial Bold.ttf', 'C:/Windows/Fonts/arialbd.ttf'],

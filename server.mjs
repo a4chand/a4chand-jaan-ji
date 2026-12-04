@@ -33,10 +33,32 @@ api.on("exit", (c) => { console.error("API server exited with code", c); process
 // (same pattern as the /api proxy above). The editor is additive: if it
 // exits, the panel keeps running and /auto-editor-app/* answers 502.
 const EDITOR_PORT = Number(process.env.AUTO_EDITOR_PORT || 5002);
-const editor = spawn("node", [path.join(DIR, "auto-editor", "server.js")], {
-  env: { ...process.env, PORT: String(EDITOR_PORT) }, stdio: "inherit",
-});
-editor.on("exit", (c) => { console.error("Auto Editor server exited with code", c); });
+// Editor crash par auto-recover: editor band ho to usay dobara start karo
+// (backoff ke saath, zyada se zyada 10 baar) — taake ek crash ke baad
+// /auto-editor-app/* hamesha ke liye 502 na ho jaye. NOTE: in-progress
+// campaigns sirf editor ki memory mein hoti hain — wo wapas nahi aati;
+// respawn sirf service ko zinda karta hai taake nayi campaigns foran start
+// ho saken, poora panel redeploy kiye baghair. (Railway redeploy/restart par
+// bhi yehi hota hai: beech wali campaign dobara start karni padti hai.)
+let editorRestarts = 0;
+let editorUpTimer = null;
+function startEditor() {
+  const editor = spawn("node", [path.join(DIR, "auto-editor", "server.js")], {
+    env: { ...process.env, PORT: String(EDITOR_PORT) }, stdio: "inherit",
+  });
+  // 60 second theek chale to crash counter reset — purani crashes na gin hon.
+  editorUpTimer = setTimeout(() => { editorRestarts = 0; }, 60000);
+  editor.on("exit", (c) => {
+    clearTimeout(editorUpTimer);
+    console.error("Auto Editor server exited with code", c);
+    editorRestarts++;
+    if (editorRestarts > 10) { console.error("Auto Editor crashed too many times — not restarting again"); return; }
+    const delay = Math.min(30000, 2000 * editorRestarts);
+    console.error(`Auto Editor restarting in ${delay}ms (attempt ${editorRestarts})`);
+    setTimeout(startEditor, delay);
+  });
+}
+startEditor();
 
 // --- CHAND app proxy (same origin, so the iframe is allowed) ---
 const SLOTS_HOST = "analytics-tracking-dashboard.vercel.app";
