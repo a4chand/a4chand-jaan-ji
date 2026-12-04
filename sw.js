@@ -5,7 +5,7 @@
 // in the stale UI. v4 is network-first for navigations/HTML (always fresh
 // shell) and cache-first only for content-hashed /assets/* files (safe: the
 // filename changes on every new build).
-const CACHE_NAME = "a4chand-v5";
+const CACHE_NAME = "a4chand-v6";
 const SHELL = [
   "/",
   "/index.html",
