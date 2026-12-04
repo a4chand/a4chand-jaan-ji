@@ -270,6 +270,16 @@ const server = http.createServer((req, res) => {
   let p = path.join(ROOT, url.pathname === "/" ? "index.html" : decodeURIComponent(url.pathname));
   if (!p.startsWith(ROOT)) { res.writeHead(403); res.end(); return; }
   if (!fs.existsSync(p) || fs.statSync(p).isDirectory()) p = path.join(ROOT, "index.html"); // SPA fallback
+  // Cache policy (2026-12-04 fix): the app shell must NEVER be served stale —
+  // browsers kept an old bundle for days and Storage looked broken after a
+  // deploy. index.html / sw.js / manifest.json are always revalidated;
+  // content-hashed /assets/* files are immutable for a year.
+  const cacheControlFor = (file) => {
+    if (file.endsWith("/index.html") || file.endsWith("/sw.js") || file.endsWith("/manifest.json")) return "no-cache, no-store, must-revalidate";
+    if (file.includes("/assets/")) return "public, max-age=31536000, immutable";
+    return "no-cache";
+  };
+  const cc = cacheControlFor(p);
   // Static files (incl. /uploads/* for Editors & Updates files).
   // Range requests are honoured so tutorial videos can stream/seek.
   const size = fs.statSync(p).size;
@@ -279,11 +289,11 @@ const server = http.createServer((req, res) => {
     const start = startS ? Number(startS) : 0;
     const end = endS ? Math.min(Number(endS), size - 1) : size - 1;
     if (start >= size || end < start) { res.writeHead(416, { "content-range": `bytes */${size}` }); res.end(); return; }
-    res.writeHead(206, { "content-type": MIME[path.extname(p)] || "application/octet-stream", "content-range": `bytes ${start}-${end}/${size}`, "accept-ranges": "bytes", "content-length": end - start + 1, "permissions-policy": "camera=(self), microphone=(self)" });
+    res.writeHead(206, { "content-type": MIME[path.extname(p)] || "application/octet-stream", "content-range": `bytes ${start}-${end}/${size}`, "accept-ranges": "bytes", "content-length": end - start + 1, "cache-control": cc, "permissions-policy": "camera=(self), microphone=(self)" });
     fs.createReadStream(p, { start, end }).pipe(res);
     return;
   }
-  res.writeHead(200, { "content-type": MIME[path.extname(p)] || "application/octet-stream", "accept-ranges": "bytes", "content-length": size, "permissions-policy": "camera=(self), microphone=(self)" });
+  res.writeHead(200, { "content-type": MIME[path.extname(p)] || "application/octet-stream", "accept-ranges": "bytes", "content-length": size, "cache-control": cc, "permissions-policy": "camera=(self), microphone=(self)" });
   fs.createReadStream(p).pipe(res);
 });
 server.listen(PORT, "0.0.0.0", () => console.log(`A4CHAND Jaan ji running at http://localhost:${PORT}  (API on ${API_PORT})`));

@@ -165,17 +165,17 @@ Comment 3`,rows:Math.max(X.comments,X.commentText.split(`
     if(F.status==="interrupted") return ["Interrupted","text-amber-400 border-amber-400/50 bg-amber-400/10"];
     return ["Rendering…","text-amber-400 border-amber-400/50 bg-amber-400/10"];
   };
-  const videoCard=(v,ix)=>h.jsxs("div",{key:ix,className:"border border-border bg-background p-3 space-y-2"},[
+  const videoCard=(v,ix)=>h.jsxs("div",{key:ix,className:"border border-border bg-background p-3 space-y-2",children:[
     h.jsx("div",{className:"font-bold text-foreground",children:"Video "+(v.index+1)+(v.durationSeconds?" — "+v.durationSeconds+"s":"")}),
     v.output?h.jsx("video",{controls:!0,className:"w-full rounded",src:v.output}):null,
     v.output?h.jsx("a",{href:v.output,className:"inline-block border border-primary/50 bg-primary/10 px-3 py-2 text-xs font-bold text-primary",children:"⬇️ Download Video "+(v.index+1)}):null,
     v.title?h.jsxs("div",{children:[h.jsx("div",{className:"font-bold text-foreground",children:"Title"}),h.jsx("div",{className:"text-muted-foreground whitespace-pre-wrap",children:v.title})]}):null,
     v.captionBlock?h.jsxs("div",{children:[h.jsx("div",{className:"font-bold text-foreground",children:"Caption"}),h.jsx("div",{className:"text-muted-foreground whitespace-pre-wrap",children:v.captionBlock})]}):null
-  ]);
+  ]});
   const detailBlock=F=>{
     const det=g[F.id];
     if(!det) return h.jsx("div",{className:"text-muted-foreground",children:"Loading details…"});
-    return h.jsxs("div",{className:"space-y-3"},[
+    return h.jsxs("div",{className:"space-y-3",children:[
       h.jsxs("div",{className:"text-muted-foreground",children:[
         h.jsx("span",{className:"font-bold text-foreground",children:"Brief: "}),
         det.briefName||"—",
@@ -191,21 +191,21 @@ Comment 3`,rows:Math.max(X.comments,X.commentText.split(`
         ? h.jsx("div",{className:"text-muted-foreground",children:det.status==="done"?"Videos ka record nahi mila.":"Videos abhi render ho rahi hain — thodi der baad Refresh dabao."})
         : h.jsx("div",{className:"space-y-4",children:det.videos.map(videoCard)}),
       h.jsx("button",{className:"border border-destructive/50 bg-destructive/10 px-3 py-2 text-xs font-bold text-destructive",onClick:()=>R(F),children:"Delete campaign"})
-    ]);
+    ]});
   };
   const rowCard=F=>{
     const [bl,bc]=badge(F);
-    return h.jsxs("div",{key:F.id,className:"border border-border bg-card"},[
+    return h.jsxs("div",{key:F.id,className:"border border-border bg-card",children:[
       h.jsxs("button",{className:"w-full text-left px-4 py-3 flex items-center gap-3 hover:bg-accent/50",onClick:()=>D(F),children:[
         h.jsxs("div",{className:"flex-1 min-w-0",children:[
           h.jsx("div",{className:"text-sm font-bold text-foreground truncate",children:F.name}),
           h.jsx("div",{className:"text-[11px] text-muted-foreground",children:(F.briefName?F.briefName+" • ":"")+(F.doneCount||0)+"/"+(F.totalCount||0)+" videos • "+new Date(F.createdAt).toLocaleString()})
         ]}),
         h.jsx("span",{className:"shrink-0 border px-2 py-1 text-[11px] font-bold "+bc,children:bl}),
-        h.jsx("span",{className:"shrink-0 text-muted-foreground text-xs",children:p===F.id?"▾":"▸"})
+        h.jsx("span",{className:"shrink-0 text-muted-foreground text-xs",children:p===F.id?"Close ▾":"Open ▸"})
       ]}),
       p===F.id?h.jsx("div",{className:"border-t border-border px-4 py-3 space-y-3 text-xs",children:detailBlock(F)}):null
-    ]);
+    ]});
   };
   return h.jsxs(Bn,{title:"A4CHAND Auto Editor Storage",subtitle:"Saved campaigns — apni campaigns yahan dekho, videos dobara dekho/download karo",children:[
     h.jsx("div",{className:"mb-4 border border-border bg-card px-3 py-2 text-xs text-muted-foreground",children:"Note: videos Railway ke server par rehti hain — redeploy par purani video files khatam ho sakti hain, campaign record hamesha rehta hai."}),

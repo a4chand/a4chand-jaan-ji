@@ -73176,6 +73176,14 @@ var autoEditorCampaigns_default = (() => {
         notified: false,
         error: ""
       }).returning();
+      // Notify the owner on SAVE too (user asked: notification on save as well
+      // as on completion). No actorUser here — notifyPanelUsers excludes the
+      // actor, and the owner IS the recipient. Never breaks the save.
+      try {
+        await notifyPanelUsers({ section: "auto-editors", kind: "campaign-saved", title: `💾 "${name}" Storage mein save ho gayi — videos ready hote hi batayenge.`, body: `Campaign "${name}" save ho gayi — Storage mein dekho.`, itemName: name, refType: "auto_editor_campaign", refId: row.id, dedupeKey: `autoeditor-saved:${row.id}`, recipientIds: [user.id] });
+      } catch (notifyErr) {
+        logger.warn({ err: notifyErr }, "Auto Editor save notification failed (save itself succeeded)");
+      }
       res.status(201).json(toPublicCampaign(row));
     } catch (err) {
       logger.error({ err }, "Failed to save auto editor campaign");
