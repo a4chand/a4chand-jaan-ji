@@ -3,6 +3,8 @@
 // Also proxies the CHAND Graph + Load Generator app (analytics-tracking-dashboard.vercel.app)
 // under /slots-app/ on this same origin, so it can open inside the A4CHAND panel
 // (the upstream site sends X-Frame-Options: SAMEORIGIN, so a direct iframe would be blank).
+// The vendored A4 Auto Editor (auto-editor/server.js, zero npm deps) runs as a
+// local child process and is proxied under /auto-editor-app/ the same way.
 // Usage:  PORT=5000 API_PORT=5001 DATABASE_URL='postgres://USER:PASS@HOST:5432/DB' SESSION_SECRET='a-random-secret' node server.mjs
 // It starts the API server (api-server/index.mjs) itself on API_PORT.
 import http from "node:http";
@@ -25,6 +27,16 @@ const api = spawn("node", ["--enable-source-maps", path.join(DIR, "api-server", 
   env: { ...process.env, PORT: String(API_PORT) }, stdio: "inherit",
 });
 api.on("exit", (c) => { console.error("API server exited with code", c); process.exit(c ?? 1); });
+
+// --- Vendored A4 Auto Editor (auto-editor/server.js) ---
+// Runs on its own local port; the panel proxies it under /auto-editor-app/
+// (same pattern as the /api proxy above). The editor is additive: if it
+// exits, the panel keeps running and /auto-editor-app/* answers 502.
+const EDITOR_PORT = Number(process.env.AUTO_EDITOR_PORT || 5002);
+const editor = spawn("node", [path.join(DIR, "auto-editor", "server.js")], {
+  env: { ...process.env, PORT: String(EDITOR_PORT) }, stdio: "inherit",
+});
+editor.on("exit", (c) => { console.error("Auto Editor server exited with code", c); });
 
 // --- CHAND app proxy (same origin, so the iframe is allowed) ---
 const SLOTS_HOST = "analytics-tracking-dashboard.vercel.app";
@@ -103,15 +115,14 @@ function slotsUpstreamPath(req, pathname, search) {
 }
 
 // --- A4CHAND Auto Editor proxy (same origin, so the iframe is allowed) ---
-// The Auto Editor app (a4-auto-editor-production.up.railway.app) is proxied
-// under /auto-editor-app/ on this same origin, mirroring the CHAND proxy
-// above. Its page calls relative /api/* and /outputs/* paths, which would
+// The vendored Auto Editor (auto-editor/server.js, spawned above on
+// EDITOR_PORT) is proxied under /auto-editor-app/ on this same origin.
+// Its page calls relative /api/* and /outputs/* paths, which would
 // otherwise hit the panel's own API and 404, so text responses are rewritten
 // to the proxied prefix. Its purple/cyan/red theme is recolored to the panel
 // palette (near-black #080814, green #05df72/#00c758, accent cyan #00d2ef)
 // by plain string replacement in the HTML — no Auto Editor file is changed,
 // and error text keeps its own red (#f87171).
-const AUTO_EDITOR_HOST = "a4-auto-editor-production.up.railway.app";
 
 // [search, replacement] pairs applied to the editor's HTML text only.
 // Every colour here is a theme accent of the editor page (purple/cyan/red
@@ -149,7 +160,7 @@ const AUTO_EDITOR_THEME = [
 
 function rewriteAutoEditorLocation(value) {
   if (!value) return value;
-  const abs = value.match(/^https?:\/\/a4-auto-editor-production\.up\.railway\.app(\/.*)?$/i);
+  const abs = value.match(/^http:\/\/127\.0\.0\.1(?::\d+)?(\/.*)?$/i);
   if (abs) return "/auto-editor-app" + (abs[1] || "/");
   if (value.startsWith("/") && !value.startsWith("/auto-editor-app")) {
     return "/auto-editor-app" + value;
@@ -189,9 +200,9 @@ function proxyAutoEditor(req, res, upstreamPath) {
   const headers = { ...req.headers };
   delete headers.connection;
   delete headers["accept-encoding"]; // force identity so text can be rewritten
-  headers.host = AUTO_EDITOR_HOST;
-  const preq = https.request(
-    { host: AUTO_EDITOR_HOST, port: 443, path: upstreamPath, method: req.method, headers },
+  headers.host = `127.0.0.1:${EDITOR_PORT}`;
+  const preq = http.request(
+    { host: "127.0.0.1", port: EDITOR_PORT, path: upstreamPath, method: req.method, headers },
     (pres) => {
       const outHeaders = { ...pres.headers };
       // Allow this site to be framed by the A4CHAND panel (same origin).
