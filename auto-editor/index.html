@@ -458,6 +458,7 @@ $('btnModeSingle').addEventListener('click', () => showMode('single'));
 
 // ---------- V4 Campaign Mode ----------
 let cmpBriefId = null;
+let cmpBrief = null; // last brief read via Read Brief — audios/artist saved with the campaign
 let cmpCurrent = null, cmpTimer = null; // running campaign being watched (for Save to Storage)
 function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
 function copyText(txt, btn) {
@@ -473,7 +474,7 @@ $('cmpReadBrief').onclick = async () => {
   try {
     const r = await fetch('/api/brief', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url, text }) });
     const j = await r.json(); if (!r.ok) throw new Error(j.error || 'Brief read failed');
-    cmpBriefId = j.briefId; const b = j.brief;
+    cmpBriefId = j.briefId; const b = j.brief; cmpBrief = b;
     if (b.driveUrl && !$('cmpDriveUrl').value) $('cmpDriveUrl').value = b.driveUrl;
     const sel = $('cmpEditType'); sel.innerHTML = '';
     (b.editTypes && b.editTypes.length ? b.editTypes : [{ title: 'Auto' }]).forEach((e, i) => { const o = document.createElement('option'); o.value = i; o.textContent = e.title || ('Edit Type ' + (i + 1)); sel.appendChild(o); });
@@ -549,7 +550,7 @@ $('cmpGo').onclick = async () => {
         const done = (camp.items || []).filter(x => x.status === 'done').length;
         $('cmpStatus').textContent = 'Status: ' + camp.status + ' — ' + done + '/' + camp.count + ' videos ready' + (camp.sourceCount ? ' (folder mein kul ' + camp.sourceCount + ' videos mili)' : '');
         renderCampaign(camp);
-        if (camp.status === 'done' || camp.status === 'error') { clearInterval(timer); cmpTimer = null; $('cmpGo').disabled = false; if (camp.error) $('cmpStatus').innerHTML += '<br><span class="err">' + esc(camp.error) + '</span>'; }
+        if (camp.status === 'done' || camp.status === 'error' || camp.status === 'partial') { clearInterval(timer); cmpTimer = null; $('cmpGo').disabled = false; if (camp.error) $('cmpStatus').innerHTML += '<br><span class="err">' + esc(camp.error) + '</span>'; }
       } catch (e) {}
     }, 3000);
     cmpTimer = timer;
@@ -564,19 +565,29 @@ $('cmpSave').onclick = async () => {
   if (!token) { $('cmpSaveStatus').innerHTML = '<span class="err">Login nahi mila — panel mein login karke dobara try karo.</span>'; return; }
   $('cmpSave').disabled = true; $('cmpSaveStatus').textContent = 'Storage mein save ho raha hai…';
   try {
+    // Full editor-mirror detail: fetch the live campaign so the brief's audios
+    // + every form field are stored with the campaign (old saves only had settings).
+    let live = null;
+    try { const lr = await fetch('/api/campaigns/' + cmpCurrent.campaignId); if (lr.ok) live = await lr.json(); } catch (e) {}
+    const editTypes = (live && live.editTypes) || (cmpBrief && cmpBrief.editTypes ? cmpBrief.editTypes.map(e => e.title || '') : []);
+    const editTypeIndex = Number($('cmpEditType').value) || 0;
     const payload = { editorCampaignId: cmpCurrent.campaignId, name: cmpCurrent.name || cmpCurrent.briefName || 'Campaign',
       briefName: cmpCurrent.briefName || '', briefUrl: $('cmpBriefUrl').value.trim(),
       settings: { count: Number($('cmpCount').value) || 3, startSecond: Number($('cmpStart').value) || 0,
         minDuration: Number($('cmpMin').value) || 15, maxDuration: Number($('cmpMax').value) || 20,
         platform: $('cmpPlatform').value, contentType: $('cmpContentType').value,
         searchQuery: $('cmpSearchQuery').value.trim(), template: $('cmpTemplate').value,
-        driveUrl: $('cmpDriveUrl').value.trim(), sourceUrl: $('cmpSourceUrl').value.trim() } };
+        driveUrl: $('cmpDriveUrl').value.trim(), sourceUrl: $('cmpSourceUrl').value.trim(),
+        audios: (live && live.audios && live.audios.length ? live.audios : (cmpBrief && cmpBrief.audios ? cmpBrief.audios : [])),
+        editType: editTypes[editTypeIndex] || editTypes[0] || '', editTypeIndex,
+        artist: (live && live.artist) || (cmpBrief && cmpBrief.artist) || '',
+        songTitle: (live && live.songTitle) || (cmpBrief && cmpBrief.songTitle) || '' } };
     // NOTE: '/api' + '/auto-editor-campaigns' on purpose — the panel proxy rewrites
     // the literal '/api/' inside this page to the editor's own API path.
     const r = await fetch('/api' + '/auto-editor-campaigns', { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token }, body: JSON.stringify(payload) });
     const j = await r.json(); if (!r.ok) throw new Error(j.error || 'Save failed');
     if (cmpTimer) { clearInterval(cmpTimer); cmpTimer = null; }
-    cmpCurrent = null; cmpBriefId = null;
+    cmpCurrent = null; cmpBriefId = null; cmpBrief = null;
     ['cmpName', 'cmpBriefUrl', 'cmpBriefText', 'cmpDriveUrl', 'cmpSourceUrl', 'cmpSearchQuery'].forEach(id => { $(id).value = ''; });
     $('cmpCount').value = '3'; $('cmpStart').value = '0'; $('cmpMin').value = '15'; $('cmpMax').value = '20'; $('cmpFile').value = '';
     $('cmpBriefBox').style.display = 'none'; $('cmpBriefStatus').innerHTML = '';

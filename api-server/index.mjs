@@ -73129,7 +73129,8 @@ var autoEditorCampaigns_default = (() => {
       updatedAt: row.updatedAt,
       editorLive: live ? live.editorLive : null,
       editorGone: live ? live.editorGone : null,
-      liveStatus: live ? live.status : null
+      liveStatus: live ? live.status : null,
+      liveDetail: live ? live.detail || null : null
     };
   }
   router.get("/", requireAuth, async (req, res) => {
@@ -73203,13 +73204,30 @@ var autoEditorCampaigns_default = (() => {
         res.status(404).json({ error: "Campaign not found" });
         return;
       }
-      var live = { editorLive: false, editorGone: false, status: null };
+      var live = { editorLive: false, editorGone: false, status: null, detail: null };
       try {
         var camp = await fetchEditorCampaign(row.editorCampaignId);
         if (camp === null) live.editorGone = true;
         else {
           live.editorLive = true;
           live.status = camp.status;
+          live.detail = {
+            audios: camp.audios || (camp.brief && camp.brief.audios) || [],
+            driveUrl: camp.driveUrl || "",
+            sourceUrl: camp.sourceUrl || "",
+            startSecond: camp.startSecond ?? 0,
+            minDuration: camp.minDuration,
+            maxDuration: camp.maxDuration,
+            platform: camp.platform || "",
+            contentType: camp.contentType || "",
+            searchQuery: camp.searchQuery || "",
+            template: camp.template || "",
+            editTypeIndex: camp.editTypeIndex ?? 0,
+            editType: ((camp.editTypes || [])[camp.editTypeIndex || 0]) || "",
+            artist: camp.artist || (camp.brief && camp.brief.artist) || "",
+            songTitle: camp.songTitle || (camp.brief && camp.brief.songTitle) || "",
+            items: (camp.items || []).map((it) => ({ index: it.index ?? 0, status: it.status, title: it.title || "", captionBlock: it.captionBlock || "", output: it.output || null, music: it.music || null }))
+          };
         }
       } catch {
         live.editorLive = false;
@@ -73234,6 +73252,8 @@ var autoEditorCampaigns_default = (() => {
         return;
       }
       await db.delete(autoEditorCampaignsTable).where(eq(autoEditorCampaignsTable.id, id));
+      // Best-effort: delete the editor's campaign + its video files too.
+      try { await deleteEditorCampaign(existing.editorCampaignId); } catch (delErr) { logger.warn({ err: delErr, id }, "Auto Editor delete: editor campaign cleanup failed (row deleted)"); }
       res.json({ ok: true });
     } catch (err) {
       logger.error({ err }, "Failed to delete auto editor campaign");
@@ -73283,7 +73303,8 @@ function autoEditorVideoList(camp) {
     durationSeconds: x.durationSeconds ?? null,
     title: x.title || "",
     captionBlock: x.captionBlock || "",
-    sourceName: x.sourceName || ""
+    sourceName: x.sourceName || "",
+    music: x.music || null
   }));
 }
 async function fetchEditorCampaign(editorId) {
@@ -73291,6 +73312,10 @@ async function fetchEditorCampaign(editorId) {
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`Editor status ${res.status}`);
   return res.json();
+}
+async function deleteEditorCampaign(editorId) {
+  const res = await fetch(`http://127.0.0.1:${AUTO_EDITOR_PORT}/api/campaigns/${encodeURIComponent(editorId)}`, { method: "DELETE", signal: AbortSignal.timeout(10000) });
+  if (!res.ok && res.status !== 404) throw new Error(`Editor delete status ${res.status}`);
 }
 async function autoEditorTick() {
   try {
@@ -73310,6 +73335,8 @@ async function autoEditorTick() {
             await notifyPanelUsers({ section: "auto-editors", kind: "campaign-ready", title: `✅ Aapki videos ready hain! "${row.name}" complete ho gaya hai — Auto Editor se aapki saari videos tayyar hain.`, body: `${doneCount}/${row.totalCount || camp.count || doneCount} videos ready — Storage mein dekho aur download karo.`, itemName: row.name, refType: "auto_editor_campaign", refId: row.id, dedupeKey: `autoeditor-ready:${row.id}`, recipientIds: [row.userId] });
             await db.update(autoEditorCampaignsTable).set({ notified: true }).where(eq(autoEditorCampaignsTable.id, row.id));
           }
+        } else if (camp.status === "partial") {
+          await db.update(autoEditorCampaignsTable).set({ status: "error", videos: JSON.stringify(videos), doneCount, error: camp.error || (doneCount + "/" + (row.totalCount || camp.count || doneCount) + " videos ready — baaki fail ho gayin"), updatedAt: new Date() }).where(eq(autoEditorCampaignsTable.id, row.id));
         } else if (camp.status === "error") {
           await db.update(autoEditorCampaignsTable).set({ status: "error", videos: JSON.stringify(videos), doneCount, error: camp.error || "Campaign failed", updatedAt: new Date() }).where(eq(autoEditorCampaignsTable.id, row.id));
         } else {

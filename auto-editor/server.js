@@ -1191,6 +1191,7 @@ async function runCampaign(camp) {
     const duration = camp.duration || brief.durationSeconds || 20;
     const cut = brief.cutSeconds || 3;
     for (let i = 0; i < count; i++) {
+      if (camp.deleted) return;
       const item = items.length ? items[i % items.length] : null;
       const pack = buildPostingPack(brief, i, item ? item.name : (camp.sourceName || 'video'), duration, camp.platform, editType);
       const recItem = { index: i, status: 'processing', sourceName: item ? (item.folder ? item.folder + ' / ' : '') + item.name : (camp.sourceName || 'uploaded/linked video'), title: pack.title, captionBlock: pack.captionBlock, music: pack.music, output: null, error: null };
@@ -1248,8 +1249,13 @@ async function runCampaign(camp) {
         recItem.status = 'done'; recItem.output = job.output; recItem.outputSize = job.outputSize; recItem.jobId = jobId; recItem.planSteps = plan.steps;
       } catch (e) { recItem.status = 'error'; recItem.error = String(e.message || e).slice(0, 600); }
     }
-    camp.status = camp.items.some(x => x.status === 'done') ? 'done' : 'error';
-    if (camp.status === 'error') camp.error = 'All videos failed — see each item for its error';
+    if (camp.deleted) return;
+    // Ready ONLY when EVERY video finished with an output — never on partial
+    // success. Save se lekar yahan tak campaign "processing" hi rehta hai.
+    const doneN = camp.items.filter(x => x.status === 'done' && x.output).length;
+    if (doneN === camp.items.length && camp.items.length > 0) camp.status = 'done';
+    else if (doneN === 0) { camp.status = 'error'; camp.error = 'All videos failed — see each item for its error'; }
+    else { camp.status = 'partial'; camp.error = doneN + '/' + camp.items.length + ' videos ready — ' + (camp.items.length - doneN) + ' failed, see each item for its error'; }
   } catch (e) { camp.status = 'error'; camp.error = String(e.message || e).slice(0, 800); }
 }
 
@@ -1375,8 +1381,19 @@ const server = http.createServer(async (req, res) => {
         return json(res, 202, { campaignId: campId, status: camp.status, briefName: brief.name, count: camp.count });
       } catch (e) { return json(res, 400, { error: String(e.message || e) }); }
     }
+    const dm = url.pathname.match(/^\/api\/campaigns\/([a-f0-9]+)$/);
+    if (dm && req.method === 'DELETE') {
+      const camp = campaignJobs.get(dm[1]);
+      if (!camp) return json(res, 404, { error: 'Campaign not found' });
+      camp.deleted = true; // in-flight render loop stops after the current item
+      campaignJobs.delete(dm[1]);
+      // Best-effort: delete rendered outputs + the uploaded source file.
+      try { for (const it of (camp.items || [])) { if (it.output) { const f = path.join(OUTPUTS, path.basename(it.output)); if (fs.existsSync(f)) fs.unlinkSync(f); } } } catch (e) {}
+      try { if (camp.uploadPath && fs.existsSync(camp.uploadPath)) fs.unlinkSync(camp.uploadPath); } catch (e) {}
+      return json(res, 200, { ok: true });
+    }
     const cm = url.pathname.match(/^\/api\/campaigns\/([a-f0-9]+)$/);
-    if (cm) { const camp = campaignJobs.get(cm[1]); if (!camp) return json(res, 404, { error: 'Campaign not found' }); return json(res, 200, { id: camp.id, status: camp.status, error: camp.error, count: camp.count, name: camp.name || '', sourceCount: camp.sourceCount || null, brief: { name: camp.brief.name, artist: camp.brief.artist, songTitle: camp.brief.songTitle, hashtags: camp.brief.hashtags, endDate: camp.brief.endDate }, items: camp.items }); }
+    if (cm) { const camp = campaignJobs.get(cm[1]); if (!camp) return json(res, 404, { error: 'Campaign not found' }); return json(res, 200, { id: camp.id, status: camp.status, error: camp.error, count: camp.count, name: camp.name || '', sourceCount: camp.sourceCount || null, brief: { name: camp.brief.name, artist: camp.brief.artist, songTitle: camp.brief.songTitle, hashtags: camp.brief.hashtags, endDate: camp.brief.endDate, audios: camp.brief.audios || [] }, audios: camp.brief.audios || [], driveUrl: camp.driveUrl || '', sourceUrl: camp.sourceUrl || '', startSecond: camp.startSecond || 0, minDuration: camp.minDuration, maxDuration: camp.maxDuration, platform: camp.platform, contentType: camp.contentType, searchQuery: camp.searchQuery || '', template: camp.template || '', editTypeIndex: camp.editTypeIndex || 0, editTypes: (camp.brief.editTypes || []).map(e => e.title || ''), artist: camp.brief.artist || '', songTitle: camp.brief.songTitle || '', items: camp.items }); }
 
     const jm = url.pathname.match(/^\/api\/jobs\/([a-f0-9]+)$/);
     if (jm) { const job = jobs.get(jm[1]); if (!job) return json(res, 404, { error: 'Job not found' }); return json(res, 200, job); }
