@@ -102,6 +102,139 @@ function slotsUpstreamPath(req, pathname, search) {
   return null;
 }
 
+// --- A4CHAND Auto Editor proxy (same origin, so the iframe is allowed) ---
+// The Auto Editor app (a4-auto-editor-production.up.railway.app) is proxied
+// under /auto-editor-app/ on this same origin, mirroring the CHAND proxy
+// above. Its page calls relative /api/* and /outputs/* paths, which would
+// otherwise hit the panel's own API and 404, so text responses are rewritten
+// to the proxied prefix. Its purple/cyan/red theme is recolored to the panel
+// palette (near-black #080814, green #05df72/#00c758, accent cyan #00d2ef)
+// by plain string replacement in the HTML — no Auto Editor file is changed,
+// and error text keeps its own red (#f87171).
+const AUTO_EDITOR_HOST = "a4-auto-editor-production.up.railway.app";
+
+// [search, replacement] pairs applied to the editor's HTML text only.
+// Every colour here is a theme accent of the editor page (purple/cyan/red
+// gradients, glows, borders, dark-purple surfaces).
+const AUTO_EDITOR_THEME = [
+  ["#7c3aed", "#00c758"],
+  ["#a855f7", "#05df72"],
+  ["#ff2a4d", "#05df72"],
+  ["#22d3ee", "#00d2ef"],
+  ["#f97316", "#00d2ef"],
+  ["#0891b2", "#00c758"],
+  ["#2563eb", "#05df72"],
+  ["#00ff41", "#05df72"],
+  ["#0ea5b7", "#00c758"],
+  ["#0e7490", "#047857"],
+  ["#155e75", "#065f46"],
+  ["#f0abfc", "#86efac"],
+  ["#e9d5ff", "#d1fae0"],
+  ["#fecdd3", "#d1fae0"],
+  ["#4c1d95", "#00c758"],
+  ["#33265e", "#1d5c34"],
+  ["#2b2350", "#1d5c34"],
+  ["#171233", "#0a1f14"],
+  ["#2a1030", "#0a2e1a"],
+  ["#120a1c", "#08130d"],
+  ["#05060a", "#080814"],
+  ["rgba(168,85,247,", "rgba(5,223,114,"],
+  ["rgba(34,211,238,", "rgba(0,210,239,"],
+  ["rgba(255,42,77,", "rgba(5,223,114,"],
+  ["rgba(0,255,65,", "rgba(5,223,114,"],
+  ["rgba(88,28,135,", "rgba(5,223,114,"],
+  ["rgba(8,145,178,", "rgba(0,210,239,"],
+  ["rgba(127,29,29,", "rgba(6,40,18,"],
+];
+
+function rewriteAutoEditorLocation(value) {
+  if (!value) return value;
+  const abs = value.match(/^https?:\/\/a4-auto-editor-production\.up\.railway\.app(\/.*)?$/i);
+  if (abs) return "/auto-editor-app" + (abs[1] || "/");
+  if (value.startsWith("/") && !value.startsWith("/auto-editor-app")) {
+    return "/auto-editor-app" + value;
+  }
+  return value;
+}
+
+function rewriteAutoEditorSetCookie(values) {
+  if (!values) return undefined;
+  const list = Array.isArray(values) ? values : [values];
+  return list.map((c) => {
+    let out = String(c).replace(/;\s*Domain=[^;]*/gi, "");
+    if (/;\s*Path=\//i.test(out)) {
+      out = out.replace(/;\s*Path=\//i, "; Path=/auto-editor-app/");
+    } else {
+      out += "; Path=/auto-editor-app/";
+    }
+    return out;
+  });
+}
+
+// Rewrite one proxied text response. `isHtml` adds the panel-theme recolour
+// and the section title; both kinds get the /api/ + /outputs/ path rewrites
+// so the editor page talks to the proxy instead of the panel's own API.
+function rewriteAutoEditorText(text, isHtml) {
+  let out = text.split("'/api/").join("'/auto-editor-app/api/");
+  out = out.split('"/api/').join('"/auto-editor-app/api/');
+  out = out.split("'/outputs/").join("'/auto-editor-app/outputs/");
+  out = out.split('"/outputs/').join('"/auto-editor-app/outputs/');
+  if (!isHtml) return out;
+  for (const [from, to] of AUTO_EDITOR_THEME) out = out.split(from).join(to);
+  out = out.replace("<title>A4 Auto Editor — Ultra + Campaign Mode</title>", "<title>A4CHAND Auto Editors</title>");
+  return out;
+}
+
+function proxyAutoEditor(req, res, upstreamPath) {
+  const headers = { ...req.headers };
+  delete headers.connection;
+  delete headers["accept-encoding"]; // force identity so text can be rewritten
+  headers.host = AUTO_EDITOR_HOST;
+  const preq = https.request(
+    { host: AUTO_EDITOR_HOST, port: 443, path: upstreamPath, method: req.method, headers },
+    (pres) => {
+      const outHeaders = { ...pres.headers };
+      // Allow this site to be framed by the A4CHAND panel (same origin).
+      delete outHeaders["x-frame-options"];
+      delete outHeaders["content-security-policy"];
+      delete outHeaders["content-security-policy-report-only"];
+      if (outHeaders.location) outHeaders.location = rewriteAutoEditorLocation(outHeaders.location);
+      if (outHeaders["set-cookie"]) outHeaders["set-cookie"] = rewriteAutoEditorSetCookie(outHeaders["set-cookie"]);
+      const type = String(outHeaders["content-type"] || "");
+      const transform = type.includes("text/html") || type.includes("application/json");
+      if (!transform) {
+        // Video downloads and other assets stream through untouched.
+        res.writeHead(pres.statusCode, outHeaders);
+        pres.pipe(res);
+        return;
+      }
+      // Buffered text transform (HTML/JSON responses are small).
+      delete outHeaders["content-length"];
+      const chunks = [];
+      let done = false;
+      pres.on("data", (c) => chunks.push(c));
+      pres.on("end", () => {
+        if (done) return;
+        done = true;
+        const text = rewriteAutoEditorText(Buffer.concat(chunks).toString("utf8"), type.includes("text/html"));
+        res.writeHead(pres.statusCode, outHeaders);
+        res.end(text);
+      });
+      pres.on("error", () => { if (!done) { done = true; res.writeHead(502); res.end("Auto Editor app not reachable"); } });
+    }
+  );
+  preq.on("error", (e) => { res.writeHead(502); res.end("Auto Editor app not reachable: " + e.message); });
+  req.pipe(preq);
+}
+
+// Upstream paths for the Auto Editor app: /auto-editor-app/* maps to
+// upstream /*, and /auto-editor-app (no trailing slash) maps to upstream /.
+function autoEditorUpstreamPath(pathname, search) {
+  if (pathname === "/auto-editor-app" || pathname === "/auto-editor-app/") return "/" + search;
+  if (pathname.startsWith("/auto-editor-app/")) return pathname.slice("/auto-editor-app".length) + search;
+  return null;
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://localhost");
   if (url.pathname.startsWith("/api/") || url.pathname === "/api") {
@@ -116,6 +249,11 @@ const server = http.createServer((req, res) => {
   const upstreamPath = slotsUpstreamPath(req, url.pathname, url.search);
   if (upstreamPath !== null) {
     proxySlots(req, res, upstreamPath);
+    return;
+  }
+  const autoEditorPath = autoEditorUpstreamPath(url.pathname, url.search);
+  if (autoEditorPath !== null) {
+    proxyAutoEditor(req, res, autoEditorPath);
     return;
   }
   let p = path.join(ROOT, url.pathname === "/" ? "index.html" : decodeURIComponent(url.pathname));
