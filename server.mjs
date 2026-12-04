@@ -204,6 +204,29 @@ function rewriteAutoEditorSetCookie(values) {
   });
 }
 
+// Google Drive fallback for finished videos: the editor 404s a video when its
+// local file is gone (Railway restart/redeploy wiped it). If that video was
+// uploaded to Drive, stream it from there instead — the same
+// /auto-editor-app/outputs/<file> URL keeps working for playback + downloads
+// in Storage and the editor page, with Range support for seeking.
+// Asks the API server (localhost, shared-secret header) for the bytes; the
+// API server only ever serves files recorded in its drive_files table.
+function driveOutputFallback(req, res, upstreamPath) {
+  const name = decodeURIComponent(upstreamPath.slice("/outputs/".length).split("?")[0].split("/").pop() || "");
+  if (!/^[A-Za-z0-9._-]+$/.test(name)) { res.writeHead(404); res.end(); return; }
+  const headers = { "x-drive-internal": process.env.SESSION_SECRET || "" };
+  if (req.headers.range) headers.range = req.headers.range;
+  const ireq = http.request(
+    { host: "127.0.0.1", port: API_PORT, path: "/api/drive/by-output?name=" + encodeURIComponent(name), method: "GET", headers },
+    (ires) => {
+      res.writeHead(ires.statusCode, ires.headers);
+      ires.pipe(res);
+    }
+  );
+  ireq.on("error", () => { if (!res.headersSent) { res.writeHead(404); } res.end(); });
+  ireq.end();
+}
+
 // Rewrite one proxied text response. `isHtml` adds the panel-theme recolour
 // and the section title; both kinds get the /api/ + /outputs/ path rewrites
 // so the editor page talks to the proxy instead of the panel's own API.
@@ -233,6 +256,12 @@ function proxyAutoEditor(req, res, upstreamPath) {
       delete outHeaders["content-security-policy-report-only"];
       if (outHeaders.location) outHeaders.location = rewriteAutoEditorLocation(outHeaders.location);
       if (outHeaders["set-cookie"]) outHeaders["set-cookie"] = rewriteAutoEditorSetCookie(outHeaders["set-cookie"]);
+      // Finished video whose local file is gone (restart/redeploy)? Try Drive.
+      if (upstreamPath.startsWith("/outputs/") && pres.statusCode === 404) {
+        pres.resume(); // discard the editor's 404 body; the fallback writes the response
+        driveOutputFallback(req, res, upstreamPath);
+        return;
+      }
       const type = String(outHeaders["content-type"] || "");
       const transform = type.includes("text/html") || type.includes("application/json");
       if (!transform) {

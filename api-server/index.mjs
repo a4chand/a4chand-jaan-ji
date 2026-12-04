@@ -73233,6 +73233,7 @@ var autoEditorCampaigns_default = (() => {
             tags: (camp.brief && camp.brief.tags) || [],
             items: (camp.items || []).map((it) => ({ index: it.index ?? 0, status: it.status, title: it.title || "", captionBlock: it.captionBlock || "", output: it.output || null, outputSize: it.outputSize ?? null, music: it.music || null, sourceName: it.sourceName || "", durationSeconds: it.durationSeconds ?? null, audioApplied: !!it.audioApplied, audioNote: it.audioNote || "", error: it.error || "", mixedFrom: it.mixedFrom || [] }))
           };
+          live.detail.items = await withDriveInfo(row.editorCampaignId, live.detail.items);
         }
       } catch {
         live.editorLive = false;
@@ -73337,7 +73338,7 @@ async function autoEditorTick() {
           await db.update(autoEditorCampaignsTable).set({ status: "interrupted", error: "Editor restart ho gaya (redeploy) — is campaign ki videos server se khatam ho gayi. Campaign record Storage mein saved hai.", updatedAt: new Date() }).where(eq(autoEditorCampaignsTable.id, row.id));
           continue;
         }
-        const videos = autoEditorVideoList(camp);
+        const videos = await withDriveInfo(row.editorCampaignId, autoEditorVideoList(camp));
         const doneCount = videos.length;
         if (camp.status === "done") {
           await db.update(autoEditorCampaignsTable).set({ status: "done", videos: JSON.stringify(videos), doneCount, updatedAt: new Date() }).where(eq(autoEditorCampaignsTable.id, row.id));
@@ -73365,6 +73366,322 @@ function startAutoEditorWatcher() {
   autoEditorTick();
   setInterval(autoEditorTick, 3e4);
 }
+// ---------------------------------------------------------------------------
+// Google Drive backup for Auto Editor finished videos (main panel only).
+// Finished videos auto-upload to the user's own Google Drive the moment they
+// are ready: folder "A4CHAND Auto Editor" -> "Campaign Name — date" ->
+// "Video 1.mp4", "Video 2.mp4", ... + a "Video N.txt" title/caption sheet.
+// The Drive API client lives in ./drive-lib.mjs (plain Node, zero npm deps);
+// this section only wires it to Neon (tokens + file map), the OAuth web
+// flow, the upload watcher, and the post-restart download fallback.
+// Files stay PRIVATE (drive.file scope — the app only ever sees files it
+// created itself; no "Anyone with the link" needed). Ready videos survive a
+// Railway restart because they live on Drive; in-progress rendering is still
+// lost on restart (in-memory editor state) — that limit is unchanged.
+// One-time connect (done by the user himself): Google Cloud OAuth client
+// (GOOGLE_DRIVE_CLIENT_ID / GOOGLE_DRIVE_CLIENT_SECRET as Railway vars,
+// redirect https://<panel>/api/drive/callback, consent screen in Production
+// so the refresh token does not expire after 7 days) -> panel Auto Editors
+// page -> "Connect Google Drive" -> sign in as aymen4chand@gmail.com -> Allow.
+// ---------------------------------------------------------------------------
+import * as driveLib from "./drive-lib.mjs";
+const DRIVE_ROOT_FOLDER = "A4CHAND Auto Editor";
+const driveOAuthStates = new Map();
+const driveRefreshInflight = new Map();
+const driveUploading = new Set();
+let driveTickRunning = false;
+function driveRedirectUri() {
+  if (process.env.GOOGLE_DRIVE_REDIRECT_URI) return process.env.GOOGLE_DRIVE_REDIRECT_URI;
+  const host = process.env.RAILWAY_PUBLIC_DOMAIN || "money-is-everything.up.railway.app";
+  return `https://${host}/api/drive/callback`;
+}
+function driveClientConfig() {
+  const clientId = process.env.GOOGLE_DRIVE_CLIENT_ID || "";
+  const clientSecret = process.env.GOOGLE_DRIVE_CLIENT_SECRET || "";
+  return { configured: !!(clientId && clientSecret), clientId, clientSecret, redirectUri: driveRedirectUri() };
+}
+async function ensureDriveTables() {
+  try {
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "drive_tokens" (
+          "user_id" integer PRIMARY KEY NOT NULL,
+          "refresh_token" text NOT NULL,
+          "access_token" text DEFAULT '' NOT NULL,
+          "access_token_expires_at" timestamp with time zone,
+          "drive_email" text DEFAULT '' NOT NULL,
+          "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+          "updated_at" timestamp with time zone DEFAULT now() NOT NULL
+        )`);
+    await db.execute(sql`
+        CREATE TABLE IF NOT EXISTS "drive_files" (
+          "id" serial PRIMARY KEY NOT NULL,
+          "user_id" integer NOT NULL,
+          "editor_campaign_id" text NOT NULL,
+          "campaign_name" text DEFAULT '' NOT NULL,
+          "video_index" integer DEFAULT 0 NOT NULL,
+          "video_title" text DEFAULT '' NOT NULL,
+          "output_name" text DEFAULT '' NOT NULL,
+          "drive_file_id" text DEFAULT '' NOT NULL,
+          "drive_link" text DEFAULT '' NOT NULL,
+          "drive_folder_id" text DEFAULT '' NOT NULL,
+          "size_bytes" bigint,
+          "status" text DEFAULT 'pending' NOT NULL,
+          "error" text DEFAULT '' NOT NULL,
+          "attempts" integer DEFAULT 0 NOT NULL,
+          "created_at" timestamp with time zone DEFAULT now() NOT NULL,
+          "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
+          CONSTRAINT "drive_files_campaign_video_unique" UNIQUE ("editor_campaign_id", "video_index")
+        )`);
+  } catch (err) {
+    logger.error({ err }, "Failed to ensure Google Drive tables");
+  }
+}
+async function getDriveTokenRow(userId) {
+  const r = await db.execute(sql`SELECT * FROM "drive_tokens" WHERE "user_id" = ${userId} LIMIT 1`);
+  return (r.rows && r.rows[0]) || null;
+}
+async function saveDriveTokens(userId, { refreshToken, accessToken, expiresIn, email }) {
+  const expiresAt = new Date(Date.now() + Math.max(60, Number(expiresIn) || 3600) * 1000);
+  await db.execute(sql`INSERT INTO "drive_tokens" ("user_id", "refresh_token", "access_token", "access_token_expires_at", "drive_email", "created_at", "updated_at") VALUES (${userId}, ${refreshToken}, ${accessToken}, ${expiresAt.toISOString()}, ${email || ""}, now(), now()) ON CONFLICT ("user_id") DO UPDATE SET "refresh_token" = EXCLUDED."refresh_token", "access_token" = EXCLUDED."access_token", "access_token_expires_at" = EXCLUDED."access_token_expires_at", "drive_email" = EXCLUDED."drive_email", "updated_at" = now()`);
+}
+// Fresh access token for a user (refreshes + persists when expired). Null when
+// Drive is not configured or not connected. Refresh is single-flight per user.
+async function getDriveAccessToken(userId) {
+  const cfg = driveClientConfig();
+  if (!cfg.configured) return null;
+  const row = await getDriveTokenRow(userId);
+  if (!row || !row.refresh_token) return null;
+  if (row.access_token && row.access_token_expires_at && new Date(row.access_token_expires_at).getTime() > Date.now() + 60000) {
+    return row.access_token;
+  }
+  let p = driveRefreshInflight.get(userId);
+  if (!p) {
+    p = (async () => {
+      try {
+        const t = await driveLib.refreshAccessToken({ clientId: cfg.clientId, clientSecret: cfg.clientSecret, refreshToken: row.refresh_token });
+        await db.execute(sql`UPDATE "drive_tokens" SET "access_token" = ${t.accessToken}, "access_token_expires_at" = ${new Date(Date.now() + (t.expiresIn || 3600) * 1000).toISOString()}, "refresh_token" = ${t.refreshToken || row.refresh_token}, "updated_at" = now() WHERE "user_id" = ${userId}`);
+        return t.accessToken;
+      } catch (err) {
+        logger.warn({ err, userId }, "Google Drive token refresh failed");
+        return null;
+      } finally {
+        driveRefreshInflight.delete(userId);
+      }
+    })();
+    driveRefreshInflight.set(userId, p);
+  }
+  return p;
+}
+// Merge Drive info (file id / link / status) into a videos array by index.
+async function withDriveInfo(editorCampaignId, videos) {
+  try {
+    const r = await db.execute(sql`SELECT "video_index", "drive_file_id", "drive_link", "status", "error", "updated_at" FROM "drive_files" WHERE "editor_campaign_id" = ${editorCampaignId}`);
+    const byIndex = new Map((r.rows || []).map((x) => [Number(x.video_index), x]));
+    return (videos || []).map((v) => {
+      const d = byIndex.get(Number(v.index ?? 0));
+      if (!d) return v;
+      const out = { ...v, driveStatus: d.status || undefined, driveError: d.error || undefined };
+      if (d.drive_file_id) { out.driveFileId = d.drive_file_id; out.driveLink = d.drive_link || undefined; }
+      if (d.updated_at) out.driveUploadedAt = new Date(d.updated_at).toISOString();
+      return out;
+    });
+  } catch (err) {
+    logger.warn({ err }, "Drive info merge failed");
+    return videos;
+  }
+}
+async function markDriveFile(row, video, patch) {
+  const outName = String(video.output || "").split("/").pop();
+  const idx = video.index ?? 0;
+  try {
+    const r = await db.execute(sql`SELECT * FROM "drive_files" WHERE "editor_campaign_id" = ${row.editorCampaignId} AND "video_index" = ${idx} LIMIT 1`);
+    const existing = r.rows && r.rows[0];
+    if (existing) {
+      await db.execute(sql`UPDATE "drive_files" SET "status" = ${patch.status}, "drive_file_id" = ${patch.driveFileId || existing.drive_file_id || ""}, "drive_link" = ${patch.driveLink || existing.drive_link || ""}, "drive_folder_id" = ${patch.driveFolderId || existing.drive_folder_id || ""}, "size_bytes" = ${patch.size != null ? patch.size : existing.size_bytes}, "error" = ${patch.error || ""}, "attempts" = ${Number(existing.attempts || 0) + 1}, "updated_at" = now() WHERE "id" = ${existing.id}`);
+    } else {
+      await db.execute(sql`INSERT INTO "drive_files" ("user_id", "editor_campaign_id", "campaign_name", "video_index", "video_title", "output_name", "drive_file_id", "drive_link", "drive_folder_id", "size_bytes", "status", "error", "attempts", "created_at", "updated_at") VALUES (${row.userId}, ${row.editorCampaignId}, ${row.name}, ${idx}, ${video.title || ""}, ${outName}, ${patch.driveFileId || ""}, ${patch.driveLink || ""}, ${patch.driveFolderId || ""}, ${patch.size != null ? patch.size : null}, ${patch.status}, ${patch.error || ""}, 1, now(), now())`);
+    }
+  } catch (err) {
+    logger.warn({ err }, "Drive: drive_files upsert failed");
+    return;
+  }
+  // Patch the stored Storage record so the video carries its Drive link.
+  try {
+    const freshRows = await db.select().from(autoEditorCampaignsTable).where(eq(autoEditorCampaignsTable.id, row.id));
+    const fresh = freshRows && freshRows[0];
+    if (fresh) {
+      let videos = [];
+      try { videos = JSON.parse(fresh.videos || "[]"); } catch { videos = []; }
+      const v = videos.find((x) => (x.index ?? 0) === idx);
+      if (v) {
+        if (patch.driveFileId) { v.driveFileId = patch.driveFileId; v.driveLink = patch.driveLink; v.driveUploadedAt = new Date().toISOString(); }
+        v.driveStatus = patch.status;
+        if (patch.error) v.driveError = patch.error; else delete v.driveError;
+        await db.update(autoEditorCampaignsTable).set({ videos: JSON.stringify(videos), updatedAt: new Date() }).where(eq(autoEditorCampaignsTable.id, row.id));
+      }
+    }
+  } catch (err) {
+    logger.warn({ err }, "Drive: patching campaign videos JSON failed");
+  }
+}
+async function uploadVideoToDrive(row, video) {
+  const key = `${row.editorCampaignId}:${video.index ?? 0}`;
+  if (driveUploading.has(key)) return;
+  driveUploading.add(key);
+  try {
+    const accessToken = await getDriveAccessToken(row.userId);
+    if (!accessToken) return;
+    const outName = String(video.output || "").split("/").pop();
+    if (!outName) return;
+    const localPath = path.join(globalThis.__dirname, "..", "auto-editor", "outputs", outName);
+    if (!fs.existsSync(localPath) || !fs.statSync(localPath).isFile()) {
+      await markDriveFile(row, video, { status: "lost", error: "Local file server par nahi mili (restart/redeploy ho gaya) — Drive par upload nahi ho saki." });
+      return;
+    }
+    const folderName = driveLib.campaignFolderName(row.name, row.createdAt);
+    const rootId = await driveLib.findOrCreateFolder(accessToken, DRIVE_ROOT_FOLDER, null);
+    const folderId = await driveLib.findOrCreateFolder(accessToken, folderName, rootId);
+    const videoNo = (video.index ?? 0) + 1;
+    const up = await driveLib.uploadLocalFile(accessToken, { name: `Video ${videoNo}.mp4`, mimeType: "video/mp4", parents: [folderId], filePath: localPath });
+    try {
+      const music = video.music ? (typeof video.music === "string" ? video.music : JSON.stringify(video.music)) : "";
+      const sheet = [`Title: ${video.title || ""}`, "", "Caption:", video.captionBlock || "", "", `Music: ${music}`, `Timing: ${video.audioNote || ""}`, `Source: ${video.sourceName || ""}`, `Duration: ${video.durationSeconds ?? ""}s`, `Campaign: ${row.name}`].join("\n");
+      await driveLib.uploadTextFile(accessToken, { name: `Video ${videoNo}.txt`, parents: [folderId], text: sheet });
+    } catch (sheetErr) {
+      logger.warn({ err: sheetErr }, "Drive caption sheet upload failed (video itself uploaded)");
+    }
+    await markDriveFile(row, video, { status: "done", driveFileId: up.id, driveLink: driveLib.driveWebLink(up.id), driveFolderId: folderId, size: up.size || video.outputSize || null, error: "" });
+    logger.info({ campaign: row.name, video: videoNo, driveFileId: up.id }, "Auto Editor video uploaded to Google Drive");
+  } catch (err) {
+    logger.warn({ err, campaign: row.name, index: video.index }, "Google Drive upload failed");
+    await markDriveFile(row, video, { status: "failed", error: String(err && err.message ? err.message : err).slice(0, 300) });
+  } finally {
+    driveUploading.delete(key);
+  }
+}
+async function driveUploadTick() {
+  if (driveTickRunning) return;
+  driveTickRunning = true;
+  try {
+    const rows = await db.select().from(autoEditorCampaignsTable).orderBy(desc(autoEditorCampaignsTable.createdAt)).limit(50);
+    for (const row of rows) {
+      let videos = [];
+      try { videos = JSON.parse(row.videos || "[]"); } catch { videos = []; }
+      if (!videos.length) continue;
+      for (const video of videos) {
+        if (!video.output) continue;
+        try {
+          const r = await db.execute(sql`SELECT "id", "status", "attempts", "updated_at" FROM "drive_files" WHERE "editor_campaign_id" = ${row.editorCampaignId} AND "video_index" = ${video.index ?? 0} LIMIT 1`);
+          const ex = r.rows && r.rows[0];
+          if (ex && ex.status === "done") continue;
+          if (ex && ex.status === "lost") continue;
+          if (ex && ex.status === "failed" && Number(ex.attempts || 0) >= 5) continue;
+          if (ex && ex.status === "failed" && ex.updated_at && Date.now() - new Date(ex.updated_at).getTime() < 5 * 60 * 1000) continue;
+          await uploadVideoToDrive(row, video);
+        } catch (err) {
+          logger.warn({ err, campaign: row.name, index: video.index }, "Drive upload tick: video check failed");
+        }
+      }
+    }
+  } catch (err) {
+    logger.error({ err }, "Google Drive upload tick error");
+  } finally {
+    driveTickRunning = false;
+  }
+}
+function startDriveUploadWatcher() {
+  logger.info("Google Drive upload watcher started — tick every 30s");
+  driveUploadTick();
+  setInterval(driveUploadTick, 3e4);
+}
+var drive_default = (() => {
+  var router = (0, import_express9.Router)();
+  router.get("/status", requireAuth, async (req, res) => {
+    try {
+      const cfg = driveClientConfig();
+      const row = await getDriveTokenRow(req.user.id);
+      res.json({ configured: cfg.configured, connected: !!(row && row.refresh_token), email: (row && row.drive_email) || "", canConnect: isMainAdminUser(req.user) });
+    } catch (err) {
+      logger.error({ err }, "Drive status failed");
+      res.status(500).json({ error: "Could not check Drive status" });
+    }
+  });
+  router.get("/auth", requireAuth, async (req, res) => {
+    try {
+      if (!isMainAdminUser(req.user)) { res.status(403).json({ error: "Only the main admin can connect Google Drive" }); return; }
+      const cfg = driveClientConfig();
+      if (!cfg.configured) { res.status(400).json({ error: "Google Drive setup baaki hai — Railway mein GOOGLE_DRIVE_CLIENT_ID aur GOOGLE_DRIVE_CLIENT_SECRET dalna hai." }); return; }
+      const state = randomBytes(16).toString("hex");
+      driveOAuthStates.set(state, { userId: req.user.id, expiresAt: Date.now() + 10 * 60 * 1000 });
+      res.redirect(driveLib.buildAuthUrl({ clientId: cfg.clientId, redirectUri: cfg.redirectUri, state }));
+    } catch (err) {
+      logger.error({ err }, "Drive auth start failed");
+      res.status(500).json({ error: "Could not start Drive connect" });
+    }
+  });
+  router.get("/callback", async (req, res) => {
+    try {
+      const { code, state, error } = req.query || {};
+      if (error || !code || !state) { res.redirect("/auto-editors?drive=error"); return; }
+      const st = driveOAuthStates.get(String(state));
+      driveOAuthStates.delete(String(state));
+      if (!st || st.expiresAt < Date.now()) { res.redirect("/auto-editors?drive=error"); return; }
+      const cfg = driveClientConfig();
+      if (!cfg.configured) { res.redirect("/auto-editors?drive=error"); return; }
+      const t = await driveLib.exchangeCode({ clientId: cfg.clientId, clientSecret: cfg.clientSecret, redirectUri: cfg.redirectUri, code: String(code) });
+      if (!t.refreshToken) { logger.warn("Drive callback: Google gave no refresh token"); res.redirect("/auto-editors?drive=error"); return; }
+      let email = "";
+      try { const u = await driveLib.fetchDriveUser(t.accessToken); email = u.email || ""; } catch { /* email is optional */ }
+      await saveDriveTokens(st.userId, { refreshToken: t.refreshToken, accessToken: t.accessToken, expiresIn: t.expiresIn, email });
+      logger.info({ userId: st.userId, email }, "Google Drive connected");
+      res.redirect("/auto-editors?drive=connected");
+    } catch (err) {
+      logger.error({ err }, "Drive callback failed");
+      res.redirect("/auto-editors?drive=error");
+    }
+  });
+  router.post("/disconnect", requireAuth, async (req, res) => {
+    try {
+      if (!isMainAdminUser(req.user)) { res.status(403).json({ error: "Only the main admin can disconnect Google Drive" }); return; }
+      await db.execute(sql`DELETE FROM "drive_tokens" WHERE "user_id" = ${req.user.id}`);
+      res.json({ ok: true });
+    } catch (err) {
+      logger.error({ err }, "Drive disconnect failed");
+      res.status(500).json({ error: "Could not disconnect Drive" });
+    }
+  });
+  // Internal only: server.mjs asks for a finished video's bytes by its local
+  // output name (after the editor 404s — e.g. a restart wiped the local file).
+  // Must carry x-drive-internal: SESSION_SECRET; localhost only. Only files
+  // recorded in drive_files are ever served (no arbitrary Drive access).
+  router.get("/by-output", async (req, res) => {
+    try {
+      const secret = process.env.SESSION_SECRET || "";
+      const given = String(req.headers["x-drive-internal"] || "");
+      const ok = secret && given.length === secret.length && timingSafeEqual(Buffer.from(given), Buffer.from(secret));
+      if (!ok) { res.status(401).json({ error: "Unauthorized" }); return; }
+      const name = String(req.query && req.query.name ? req.query.name : "").split("/").pop();
+      if (!name || !/^[A-Za-z0-9._-]+$/.test(name)) { res.status(400).json({ error: "Invalid file name" }); return; }
+      const r = await db.execute(sql`SELECT "drive_file_id", "user_id" FROM "drive_files" WHERE "output_name" = ${name} AND "status" = 'done' ORDER BY "updated_at" DESC LIMIT 1`);
+      const row = r.rows && r.rows[0];
+      if (!row || !row.drive_file_id) { res.status(404).json({ error: "Not on Drive" }); return; }
+      const accessToken = await getDriveAccessToken(row.user_id);
+      if (!accessToken) { res.status(503).json({ error: "Drive not connected" }); return; }
+      const gres = await driveLib.downloadFileResponse(accessToken, row.drive_file_id, req.headers.range || null);
+      if (!gres.ok) { res.status(gres.status === 404 ? 404 : 502).json({ error: "Drive download failed" }); return; }
+      const headers = { "content-type": "video/mp4", "accept-ranges": "bytes", "cache-control": "private, max-age=0" };
+      if (gres.headers.get("content-length")) headers["content-length"] = gres.headers.get("content-length");
+      if (gres.headers.get("content-range")) headers["content-range"] = gres.headers.get("content-range");
+      res.writeHead(gres.status, headers);
+      if (gres.body) { for await (const chunk of gres.body) { if (!res.writableEnded) res.write(Buffer.from(chunk)); } }
+      res.end();
+    } catch (err) {
+      logger.error({ err }, "Drive by-output failed");
+      if (!res.headersSent) res.status(500).json({ error: "Drive download failed" }); else res.end();
+    }
+  });
+  return router;
+})();
 async function ensureDraftOrders() {
   try {
     await db.execute(sql`
@@ -75554,6 +75871,7 @@ router9.use("/slots-items", slotsItems_default);
 router9.use("/approved-slots", approvedSlots_default);
 router9.use("/draft-orders", draftOrders_default);
 router9.use("/auto-editor-campaigns", autoEditorCampaigns_default);
+router9.use("/drive", drive_default);
 router9.use("/notifications", notifications_default);
 router9.use("/chat-v2", chatV2_default);
 router9.use("/channels", channels_default);
@@ -75636,10 +75954,12 @@ app_default.listen(port, async (err) => {
   await ensureApprovedSlotsItems();
   await ensureDraftOrders();
   await ensureAutoEditorCampaigns();
+  await ensureDriveTables();
   await ensurePanelNotifications();
   await ensureChatV2();
   startExecutor();
   startAutoEditorWatcher();
+  startDriveUploadWatcher();
 });
 /*! Bundled license information:
 

@@ -123,6 +123,16 @@
     <button type="button" class="modeBtn" id="btnModeSingle">✂️ DUSRA EDITOR<small>Single Video Edit — ek video upload/link karo, templates + effects + captions ke saath khud edit karo</small></button>
   </div>
 
+  <!-- Google Drive backup: finished videos auto-upload to the user's Drive. -->
+  <div class="card" id="driveBar" style="border-color:#00c758">
+    <div class="step" style="color:#05df72">☁️ Google Drive — Storage Backup</div>
+    <div id="driveStatus" class="hint">Checking Drive connection…</div>
+    <div style="margin-top:10px">
+      <button type="button" id="driveConnectBtn" style="display:none;background:linear-gradient(90deg,#05df72,#00c758);color:#04120a;border:0;border-radius:10px;padding:11px 18px;font-size:15px;font-weight:800;cursor:pointer">🔗 Connect Google Drive</button>
+      <span id="driveHint" class="hint"></span>
+    </div>
+  </div>
+
   <div id="modeCampaign">
   <!-- ================= CAMPAIGN MODE ================= -->
   <div class="card" style="border-color:#ff2a4d;box-shadow:0 0 26px rgba(255,42,77,.25),0 12px 34px rgba(0,0,0,.5)">
@@ -684,6 +694,30 @@ $('cmpSave').onclick = async () => {
     }, 3000);
     cmpTimer = timer;
   }
+})();
+
+// ---------- Google Drive backup ----------
+// Panel API calls use the concat form on purpose — the panel proxy rewrites
+// the quoted api path inside this page to the editor's own API path.
+(function driveStatus(){
+  const bar = $('driveStatus'), btn = $('driveConnectBtn'), hint = $('driveHint');
+  if (!bar) return;
+  const params = new URLSearchParams(location.search);
+  const justConnected = params.get('drive') === 'connected';
+  const justFailed = params.get('drive') === 'error';
+  if (justConnected) { bar.innerHTML = '✅ <b>Google Drive connected!</b> Ready videos ab aapke Drive par bhi save hongi — folder <b>A4CHAND Auto Editor</b>.'; return; }
+  const token = localStorage.getItem('a4s_token');
+  if (!token) { bar.textContent = 'Drive connect karne ke liye pehle panel mein login karo.'; return; }
+  fetch('/api' + '/drive/status', { headers: { 'Authorization': 'Bearer ' + token } })
+    .then(r => r.json())
+    .then(j => {
+      if (!j.configured) { bar.innerHTML = '⚠️ Drive setup baaki hai — Railway mein Google Drive Client ID/Secret dalna hai (admin ka kaam).'; }
+      else if (j.connected) { bar.innerHTML = '✅ <b>Google Drive connected</b>' + (j.email ? ' — <b>' + esc(j.email) + '</b>' : '') + ' — ready videos auto-upload hongi: folder <b>A4CHAND Auto Editor</b> (private, sirf aapke account mein).'; }
+      else if (j.canConnect) { bar.innerHTML = (justFailed ? '<span class="err">Drive connect nahi ho saka — dobara try karo.</span><br>' : '') + 'Google Drive connect nahi hai — ready videos sirf server par hain (restart par khatam ho sakti hain). Connect karo to wo Drive par bhi save hongi — jitni marzi stories/Reels, koi limit nahi.'; if (btn) btn.style.display = 'inline-block'; if (hint) hint.textContent = ' Ek dafa connect karo — phir har ready video khud Drive par jayegi.'; }
+      else { bar.textContent = 'Google Drive connect nahi hai — main admin se connect karwao.'; }
+    })
+    .catch(() => { bar.textContent = 'Drive status check nahi ho saka.'; });
+  if (btn) btn.onclick = () => { window.top.location.href = '/api' + '/drive/auth'; };
 })();
 
 </script>
