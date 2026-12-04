@@ -487,9 +487,15 @@ function downloadHttp(urlStr, dest, redirectsLeft = 5) {
       if (resp.statusCode !== 200) { resp.resume(); return reject(new Error('Download failed: HTTP ' + resp.statusCode)); }
       const out = fs.createWriteStream(dest);
       let bytes = 0;
+      const expected = parseInt(resp.headers['content-length'] || '', 10) || 0;
       resp.on('data', c => { bytes += c.length; if (bytes > MAX_FETCH) { req.destroy(new Error('File too large (max 200MB)')); } });
       resp.pipe(out);
-      out.on('finish', () => out.close(() => resolve({ bytes, contentType: resp.headers['content-type'] || '' })));
+      out.on('finish', () => out.close(() => {
+        // Server ne poori file bheje baghair connection band kar di (truncated
+        // download) — aadhi file ko video samajh kar aage mat badhao.
+        if (expected > 0 && bytes < expected) { try { fs.unlinkSync(dest); } catch {} return reject(new Error('Download adhoora reh gaya: ' + bytes + '/' + expected + ' bytes mile — connection beech mein toot gaya, dobara try karo')); }
+        resolve({ bytes, contentType: resp.headers['content-type'] || '' });
+      }));
       out.on('error', reject);
     });
     req.on('timeout', () => req.destroy(new Error('Download timed out (120s)')));
@@ -501,7 +507,7 @@ function extractDriveId(urlStr) {
   let m = s.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]{10,})/);
   if (m) return m[1];
   m = s.match(/[?&]id=([a-zA-Z0-9_-]{10,})/);
-  if (m && /drive\.google\.com/.test(s)) return m[1];
+  if (m && /drive\.(usercontent\.)?google\.com/.test(s)) return m[1];
   return null;
 }
 function isDriveFolder(urlStr) { return /drive\.google\.com\/drive\/folders\//.test(String(urlStr || '')); }
@@ -525,6 +531,53 @@ function parseDriveConfirm(html) {
   for (const im of html.matchAll(/<input[^>]+name="([^"]+)"[^>]+value="([^"]*)"/gi)) inputs[im[1]] = im[2];
   const q = new URLSearchParams(inputs).toString();
   return q ? action + (action.includes('?') ? '&' : '?') + q : action;
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+// Download ke aarzi (transient) errors — in par ek baar dobara try karna faida deta hai.
+function isTransientDownloadError(e) {
+  const m = String((e && e.message) || e || '').toLowerCase();
+  return /timed out|timeout|econnreset|econnaborted|socket hang up|eai_again|enotfound|epipe|adhoora|incomplete|http 5\d\d|http 429/.test(m);
+}
+// File ke pehle bytes padho (poori file load kiye baghair).
+function readHeadBuf(file, n) {
+  try { const fd = fs.openSync(file, 'r'); const size = fs.fstatSync(fd).size; const b = Buffer.alloc(Math.min(n, size)); fs.readSync(fd, b, 0, b.length, 0); fs.closeSync(fd); return b; } catch { return Buffer.alloc(0); }
+}
+// Kya file asal mein ek HTML page hai (video ki jagah Drive/Dropbox ne page bhej diya)?
+function isHtmlBuffer(buf) {
+  const s = buf.slice(0, 2048).toString('utf8').replace(/^\uFEFF/, '').trimStart();
+  if (!/^</.test(s)) return false;
+  return /<!doctype html|<html[\s>]|<head[\s>]|<body[\s>]/i.test(s);
+}
+// HTML page kis wajah se aaya — sign-in, quota, virus-scan ya confirm form?
+// (Google ke sign-in page ka <title> aksar 700KB+ andar hota hai — 1MB tak padho.)
+function classifyHtmlFile(file) {
+  let txt = '';
+  try { txt = fs.readFileSync(file).slice(0, 1024 * 1024).toString('utf8'); } catch {}
+  const plain = txt.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
+  if (/sign in to continue|Google Drive: Sign-in|accounts\.google\.com\/(v3\/signin|ServiceLogin)/i.test(txt) || /^sign in to continue/i.test(plain)) return { kind: 'signin', message: 'Google sign-in maang raha hai — ye file "Anyone with the link" share nahi hai' };
+  if (/quota|download limit|too many (users|downloads)|exceeded your/i.test(plain)) return { kind: 'quota', message: 'is file ki download quota khatam ho gayi hai (bahut log download kar chuke) — thodi der baad dobara try karo' };
+  if (/virus|can ?not be scanned|couldn.t be scanned|scan this file/i.test(plain)) return { kind: 'virusscan', message: 'Drive is file ko scan nahi kar saka (badi file) — Drive se "Download anyway" wala direct link do' };
+  if (/download-form/i.test(txt)) return { kind: 'confirm', message: 'Drive ne confirm page bhej diya aur usay follow nahi kiya ja saka' };
+  return { kind: 'html', message: 'Drive/Dropbox ne video ki jagah ek web page bhej diya' };
+}
+// Download ke baad, ffprobe se PEHLE check karo: file asal mein video hai ya HTML/khaali?
+// Theek ho to null, warna saaf wajah (Hinglish) — taake "not a video" ki jagah asal baat likhe.
+function downloadProblem(file, contentType) {
+  let st; try { st = fs.statSync(file); } catch { return 'Downloaded file mil hi nahi — dobara try karo'; }
+  if (!st.size || st.size < 1024) return 'Downloaded file khaali hai (0 bytes) — link/share check karo';
+  const ct = String(contentType || '').toLowerCase();
+  if (ct.includes('text/html') || ct.includes('application/xhtml+xml')) return classifyHtmlFile(file).message;
+  if (isHtmlBuffer(readHeadBuf(file, 2048))) return classifyHtmlFile(file).message;
+  return null;
+}
+// Aakhri error — file ka naam + saaf wajah + kya karna hai.
+// (Fallback ke andar wala message bhi yahi format use karta hai — dohri
+// wrapping na ho, is liye andar wala prefix/suffix pehle hata lo.)
+function downloadFailedMessage(name, reason) {
+  let r = String(reason || 'video download nahi hui').slice(0, 400);
+  r = r.replace(/^Video "[^"]*" download nahi hui:\s*/, '');
+  r = r.replace(/\s*— Drive mein file ko "Anyone with the link" \(Viewer\) share karo ya doosri file try karo$/, '');
+  return 'Video "' + name + '" download nahi hui: ' + r + ' — Drive mein file ko "Anyone with the link" (Viewer) share karo ya doosri file try karo';
 }
 function runYtdlp(urlStr, outTemplate) {
   return new Promise(async (resolve, reject) => {
@@ -563,22 +616,30 @@ async function fetchSource(urlStr) {
     const fid = extractDriveId(raw);
     if (!fid) throw new Error('Could not find a file ID in that Drive link');
     const tmp = path.join(UPLOADS, id + '.bin');
-    await downloadHttp(`https://drive.google.com/uc?export=download&confirm=t&id=${fid}`, tmp);
-    // If Drive answered with its HTML confirm page, follow the real download form once.
-    const head = fs.readFileSync(tmp).slice(0, 2048).toString('utf8');
-    if (/^\s*</.test(head) && /html|download-form|virus/i.test(head)) {
+    // Drive kabhi kabhi video ki jagah HTML page bhejta hai (virus-scan confirm,
+    // sign-in, quota). Confirm form ko 3 baar tak follow karo; phir bhi HTML
+    // aaye to saaf wajah ke saath fail karo — HTML ko video samajh kar aage mat badhao.
+    let driveUrl = `https://drive.google.com/uc?export=download&confirm=t&id=${fid}`;
+    let driveProblem = null;
+    for (let step = 0; step < 3; step++) {
+      const info = await downloadHttp(driveUrl, tmp);
+      driveProblem = downloadProblem(tmp, info.contentType);
+      if (!driveProblem) break;
       const html = fs.readFileSync(tmp).toString('utf8');
       const real = parseDriveConfirm(html);
-      if (!real) { fs.unlinkSync(tmp); throw new Error('Drive did not release the file — make sure the file is shared as "Anyone with the link"'); }
-      await downloadHttp(real, tmp);
+      if (!real) { try { fs.unlinkSync(tmp); } catch {} throw new Error(downloadFailedMessage('drive-' + fid, driveProblem)); }
+      driveUrl = real;
     }
+    if (driveProblem) { try { fs.unlinkSync(tmp); } catch {} throw new Error(downloadFailedMessage('drive-' + fid, driveProblem)); }
     filePath = tmp; originalName = 'drive-' + fid;
   } else {
     // direct: a real video file URL, or a page yt-dlp understands
     const urlExt = (path.extname(u.pathname) || '').toLowerCase();
     if (VIDEO_EXTS.includes(urlExt)) {
       filePath = path.join(UPLOADS, id + urlExt);
-      await downloadHttp(raw, filePath);
+      const info = await downloadHttp(raw, filePath);
+      const problem = downloadProblem(filePath, info.contentType);
+      if (problem) { try { fs.unlinkSync(filePath); } catch {} throw new Error(downloadFailedMessage(path.basename(u.pathname) || 'video', problem)); }
       originalName = path.basename(u.pathname);
     } else if (YTDLP_BIN) {
       const tmpl = path.join(UPLOADS, id + '.%(ext)s');
@@ -590,12 +651,18 @@ async function fetchSource(urlStr) {
       } catch (e) {
         // fall back to a plain fetch (maybe it is a file behind a friendly URL)
         filePath = path.join(UPLOADS, id + '.mp4');
-        try { await downloadHttp(raw, filePath); originalName = path.basename(u.pathname) || 'video.mp4'; }
-        catch { throw e; }
+        try {
+          const info = await downloadHttp(raw, filePath);
+          const problem = downloadProblem(filePath, info.contentType);
+          if (problem) { try { fs.unlinkSync(filePath); } catch {} throw new Error(downloadFailedMessage(path.basename(u.pathname) || 'video', problem)); }
+          originalName = path.basename(u.pathname) || 'video.mp4';
+        } catch (err) { if (String(err.message || '').includes('download nahi hui')) throw err; throw e; }
       }
     } else {
       filePath = path.join(UPLOADS, id + '.mp4');
-      await downloadHttp(raw, filePath);
+      const info = await downloadHttp(raw, filePath);
+      const problem = downloadProblem(filePath, info.contentType);
+      if (problem) { try { fs.unlinkSync(filePath); } catch {} throw new Error(downloadFailedMessage(path.basename(u.pathname) || 'video', problem)); }
       originalName = path.basename(u.pathname) || 'video.mp4';
     }
   }
@@ -1076,14 +1143,62 @@ function buildPostingPack(brief, idx, itemName, duration, platformPref, editType
     onScreenText: songName,
   };
 }
+// Ek folder item download karo — ffprobe se PEHLE check karo ke file asal
+// mein video hai (Drive kabhi kabhi video ki jagah sign-in/quota HTML page
+// bhej deta hai — wahi "Downloaded item is not a video" ki asal wajah thi).
+// Direct link fail ho to Drive confirm flow, phir yt-dlp — tab bhi na ho to
+// saaf wajah ke saath fail karo, taake campaign us video ko skip karke aage badhe.
 async function downloadFolderItem(item, idx) {
   const id = crypto.randomBytes(6).toString('hex');
   const dest = path.join(UPLOADS, 'camp-' + id + '.mp4');
-  if (item.downloadUrl) { await downloadHttp(item.downloadUrl, dest); }
-  else { const rec = await fetchSource(item.openUrl); return rec.path; }
-  const meta = await probe(dest);
-  if (!meta.width) { try { fs.unlinkSync(dest); } catch {} throw new Error('Downloaded item is not a video: ' + item.name); }
-  return dest;
+  const name = item.name || ('video ' + (idx + 1));
+  let lastProblem = null;
+  if (item.downloadUrl) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const info = await downloadHttp(item.downloadUrl, dest);
+        const problem = downloadProblem(dest, info.contentType);
+        if (!problem) {
+          const meta = await probe(dest);
+          if (meta.width) return dest;
+          lastProblem = 'file download to ho gayi lekin us mein video stream nahi mila (corrupt ya audio-only file)';
+        } else lastProblem = problem;
+        break; // HTML page / corrupt file deterministic hai — dobara try bekaar hai
+      } catch (e) {
+        lastProblem = String(e.message || e);
+        try { fs.unlinkSync(dest); } catch {}
+        // Aarzi error (timeout / adhoora download) ho to ek baar dobara try karo.
+        if (isTransientDownloadError(e) && attempt === 0) { await sleep(1500); continue; }
+        break;
+      }
+    }
+    try { fs.unlinkSync(dest); } catch {}
+  }
+  // Drive file ka openUrl — uc export + confirm form wala rasta (fetchSource).
+  if (item.openUrl && /drive\.google\.com\/file\/d\//.test(item.openUrl)) {
+    try { const rec = await fetchSource(item.openUrl); return rec.path; }
+    catch (e) { lastProblem = String(e.message || e); }
+  }
+  // Aakhri koshish: yt-dlp Drive file links samajhta hai aur confirm flow khud karta hai.
+  if (item.openUrl && /drive\.google\.com\/file\/d\//.test(item.openUrl)) {
+    try {
+      await detectYtdlpOnce();
+      if (YTDLP_BIN) {
+        const tmpl = path.join(UPLOADS, 'camp-' + id + '.%(ext)s');
+        await runYtdlp(item.openUrl, tmpl);
+        const found = fs.readdirSync(UPLOADS).find(f => f.startsWith('camp-' + id + '.'));
+        if (found) {
+          const p = path.join(UPLOADS, found);
+          const problem = downloadProblem(p, '');
+          const meta = problem ? null : await probe(p);
+          if (meta && meta.width) return p;
+          try { fs.unlinkSync(p); } catch {}
+          lastProblem = problem || 'yt-dlp se file aayi lekin us mein video stream nahi mila';
+        } else lastProblem = 'yt-dlp se koi file download nahi hui';
+      }
+    } catch (e) { lastProblem = String(e.message || e); }
+  }
+  throw new Error(downloadFailedMessage(name, lastProblem));
 }
 
 
@@ -1115,7 +1230,9 @@ async function fetchDropbox(urlStr, campId) {
     const direct = urlStr.replace(/([?&])dl=0/, '$1dl=1') + (urlStr.includes('dl=') ? '' : (urlStr.includes('?') ? '&dl=1' : '?dl=1'));
     const recId = crypto.randomBytes(6).toString('hex');
     const dest = path.join(UPLOADS, 'drop-' + recId + '.mp4');
-    await downloadHttp(direct, dest);
+    const info = await downloadHttp(direct, dest);
+    const problem = downloadProblem(dest, info.contentType);
+    if (problem) { try { fs.unlinkSync(dest); } catch {} throw new Error(downloadFailedMessage('Dropbox file', problem)); }
     const meta = await probe(dest);
     if (!meta.width) { try { fs.unlinkSync(dest); } catch {} throw new Error('That Dropbox link did not give a video file'); }
     return { items: [], singlePath: dest };
@@ -1190,6 +1307,17 @@ async function runCampaign(camp) {
       items = found.map(f => ({ name: f, folder: 'YouTube search: ' + query, localPath: path.join(UPLOADS, f), downloadUrl: '', openUrl: '', durationSeconds: 0 }));
     }
     camp.sourceCount = items.length || 1;
+    // Kharab source ko skip karke folder ki agli video use karne ke liye:
+    // preferred = har video ki pehli pasand; failed = download na hone wali.
+    const usedPref = new Set();
+    for (let k = 0; k < count; k++) if (items.length) usedPref.add(k % items.length);
+    const failedIdx = new Set();
+    let altCursor = 0;
+    const nextAlternate = () => {
+      for (let a = 0; a < items.length; a++) { const c = altCursor % items.length; altCursor++; if (!failedIdx.has(c) && !usedPref.has(c)) return c; }
+      for (let a = 0; a < items.length; a++) { const c = altCursor % items.length; altCursor++; if (!failedIdx.has(c)) return c; }
+      return -1;
+    };
     const editType = (brief.editTypes && brief.editTypes[camp.editTypeIndex]) || (brief.editTypes && brief.editTypes[0]) || null;
     const duration = camp.duration || brief.durationSeconds || 20;
     const cut = brief.cutSeconds || 3;
@@ -1197,14 +1325,35 @@ async function runCampaign(camp) {
       if (camp.deleted) return;
       const item = items.length ? items[i % items.length] : null;
       const pack = buildPostingPack(brief, i, item ? item.name : (camp.sourceName || 'video'), duration, camp.platform, editType);
-      const recItem = { index: i, status: 'processing', sourceName: item ? (item.folder ? item.folder + ' / ' : '') + item.name : (camp.sourceName || 'uploaded/linked video'), title: pack.title, captionBlock: pack.captionBlock, music: pack.music, output: null, error: null };
+      const recItem = { index: i, status: 'processing', sourceName: item ? (item.folder ? item.folder + ' / ' : '') + item.name : (camp.sourceName || 'uploaded/linked video'), title: pack.title, captionBlock: pack.captionBlock, music: pack.music, output: null, error: null, durationSeconds: 0, skippedSources: [] };
       camp.items.push(recItem);
       try {
         const minD = camp.minDuration || 15, maxD = Math.max(minD, camp.maxDuration || duration || 20);
         let inputPath = singlePath;
+        let useItem = item;
         if (item && item.localPath) inputPath = item.localPath;
-        else if (item) inputPath = await downloadFolderItem(item, i);
-        let srcDur = item && item.durationSeconds ? item.durationSeconds : 0;
+        else if (item) {
+          // Preferred source download na ho (Drive sign-in/quota HTML page
+          // waghera) to folder ki agli unused video try karo — ek kharab file
+          // ki wajah se poori video fail nahi honi chahiye ("koi bhi video le
+          // ke edit kar ke de"). 6 koshishon ke baad hi video ko failed likho.
+          let lastErr = null;
+          for (let attempt = 0; attempt < 6 && useItem; attempt++) {
+            try { inputPath = await downloadFolderItem(useItem, i); lastErr = null; break; }
+            catch (e) {
+              lastErr = e;
+              const curIdx = items.indexOf(useItem);
+              if (curIdx >= 0) failedIdx.add(curIdx);
+              recItem.skippedSources.push((useItem.name || 'video') + ': ' + String(e.message || e).slice(0, 200));
+              const alt = nextAlternate();
+              if (alt < 0) break;
+              useItem = items[alt];
+            }
+          }
+          if (!inputPath || lastErr) throw lastErr || new Error('Source download nahi hui');
+          if (useItem !== item) recItem.sourceName = (useItem.folder ? useItem.folder + ' / ' : '') + useItem.name + ' (pehli file download nahi hui to ye wali use ki)';
+        }
+        let srcDur = useItem && useItem.durationSeconds ? useItem.durationSeconds : 0;
         if (!srcDur && inputPath) srcDur = (await probe(inputPath)).duration || 0;
         const variant = items.length ? 0 : i; // single source -> variants by start offset + template rotation
         let startOffset = (camp.startSecond || 0) + variant * Math.min(8, Math.max(0, duration / 2));
@@ -1213,12 +1362,23 @@ async function runCampaign(camp) {
           // Source chhota hai — MIX-UP: agli clips jod kar min length puri karo
           const seq = [];
           if (items.length) { for (let k = 0; k < items.length; k++) seq.push(items[(i + k) % items.length]); }
-          const partPaths = [inputPath]; const partNames = [item ? item.name : 'video']; let total = srcDur;
+          const partPaths = [inputPath]; const partNames = [useItem ? useItem.name : (item ? item.name : 'video')]; let total = srcDur;
           let sIdx = 1;
           while (total < minD && partPaths.length < 5) {
             if (items.length) {
               if (sIdx >= seq.length && items.length === 1) { partPaths.push(inputPath); partNames.push(partNames[0] + ' (repeat)'); total += srcDur; }
-              else if (sIdx < seq.length) { const nx = seq[sIdx++]; const np = nx.localPath || await downloadFolderItem(nx, i); const nd = nx.durationSeconds || (await probe(np)).duration || 0; if (nd > 0) { partPaths.push(np); partNames.push(nx.name); total += nd; } }
+              else if (sIdx < seq.length) {
+                const nx = seq[sIdx++];
+                try {
+                  const np = nx.localPath || await downloadFolderItem(nx, i);
+                  const nd = nx.durationSeconds || (await probe(np)).duration || 0;
+                  if (nd > 0) { partPaths.push(np); partNames.push(nx.name); total += nd; }
+                } catch (e) {
+                  // Mix ka ek part download na ho to us part ko chhodo, video ko fail mat karo.
+                  const fIdx = items.indexOf(nx); if (fIdx >= 0) failedIdx.add(fIdx);
+                  recItem.skippedSources.push(nx.name + ': ' + String(e.message || e).slice(0, 200));
+                }
+              }
               else break;
             } else { partPaths.push(inputPath); partNames.push(partNames[0] + ' (repeat)'); total += srcDur; }
           }
@@ -1230,13 +1390,13 @@ async function runCampaign(camp) {
             recItem.sourceName = 'Mix: ' + partNames.join(' + ');
           }
         }
-        const pack2 = buildPostingPack(brief, i, item ? item.name : (camp.sourceName || 'video'), D, camp.platform, editType);
+        const pack2 = buildPostingPack(brief, i, (useItem || item) ? (useItem || item).name : (camp.sourceName || 'video'), D, camp.platform, editType);
         recItem.title = pack2.title; recItem.captionBlock = pack2.captionBlock; recItem.music = pack2.music; recItem.durationSeconds = D;
         const tpl = camp.template || CAMPAIGN_TEMPLATES[i % CAMPAIGN_TEMPLATES.length];
         const prompt = `hook in first 2 seconds, hard cut at ${cut} seconds, 3d cut, sharpen, big title "${pack.onScreenText.replace(/"/g, '')}", sound effects whoosh bass hit, captions`;
         // V5: apply the brief's official audio over the video (its own start time)
         let replaceAudioPath = null, replaceAudioStart = 0;
-        const pickedA = pickAudioFor(item ? item.name : (camp.sourceName || ''), brief, camp.platform);
+        const pickedA = pickAudioFor((useItem || item) ? (useItem || item).name : (camp.sourceName || ''), brief, camp.platform);
         if (pickedA && pickedA.primary && pickedA.primary.playbackUrl) {
           try { replaceAudioPath = await downloadOfficialAudio(pickedA.primary.playbackUrl); replaceAudioStart = Number(pickedA.primary.startSeconds) || 0; } catch (e) { recItem.audioNote = 'Official audio download failed — source audio kept'; }
         }

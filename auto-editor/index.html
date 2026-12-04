@@ -505,6 +505,7 @@ function renderCampaign(camp) {
     let h = '<div style="font-weight:900;font-size:17px;color:#fff">Video ' + (it.index + 1) + '</div>';
     h += '<div class="hint">Source: ' + esc(it.sourceName || '') + ' — Status: ' + esc(it.status) + (it.durationSeconds ? ' — Length: <b>' + it.durationSeconds + 's</b>' : '') + '</div>';
     if (it.mixedFrom && it.mixedFrom.length) h += '<div class="hint" style="margin-top:4px">🧩 Chhoti clips mix karke banayi gayi: ' + esc(it.mixedFrom.join(' + ')) + '</div>';
+    if (it.skippedSources && it.skippedSources.length) h += '<div class="hint" style="margin-top:4px">⚠️ ' + it.skippedSources.length + ' source file download nahi hui (Drive share/quota) — is liye folder ki doosri video use ki gayi.</div>';
     if (it.audioApplied) h += '<div style="margin-top:6px;color:#4ade80"><b>✅ Official audio is video par apply ho chuka hai</b> (brief ke start time se)</div>';
     else if (it.audioNote && it.status === 'done') h += '<div class="hint" style="margin-top:6px">🎵 ' + esc(it.audioNote) + '</div>';
     if (it.status === 'error') h += '<div class="err" style="margin-top:8px">' + esc(it.error || '') + '</div>';
