@@ -30,7 +30,7 @@ const TMP = path.join(ROOT, 'data', 'tmp');
 for (const d of [UPLOADS, OUTPUTS, TMP]) fs.mkdirSync(d, { recursive: true });
 const PORT = process.env.PORT || 3000;
 const MAX_UPLOAD = 500 * 1024 * 1024;
-const VERSION = '5.0';
+const VERSION = '5.0.1-render-queue'; // bump on every editor change — /api/health se pata chalta hai kaunsi deploy live hai
 // V3 fetch limits
 const MAX_FETCH = 200 * 1024 * 1024;          // 200MB cap for downloaded sources
 const FETCH_TIMEOUT = 120 * 1000;             // 120s per download / yt-dlp run
