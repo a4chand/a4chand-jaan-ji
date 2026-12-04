@@ -1153,6 +1153,10 @@ async function downloadFolderItem(item, idx) {
   const dest = path.join(UPLOADS, 'camp-' + id + '.mp4');
   const name = item.name || ('video ' + (idx + 1));
   let lastProblem = null;
+  // Sab se zyada kaam ki wajah (sign-in/quota/scan) — fallback chain ke aakhir
+  // mein yt-dlp ki technical ghalti isay daba na de; aakhri error mein yahi likhni hai.
+  let primaryProblem = null;
+  const noteProblem = p => { if (p && /sign-in|quota|scan|web page/i.test(String(p)) && !primaryProblem) primaryProblem = String(p); };
   if (item.downloadUrl) {
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
@@ -1163,9 +1167,11 @@ async function downloadFolderItem(item, idx) {
           if (meta.width) return dest;
           lastProblem = 'file download to ho gayi lekin us mein video stream nahi mila (corrupt ya audio-only file)';
         } else lastProblem = problem;
+        noteProblem(lastProblem);
         break; // HTML page / corrupt file deterministic hai — dobara try bekaar hai
       } catch (e) {
         lastProblem = String(e.message || e);
+        noteProblem(lastProblem);
         try { fs.unlinkSync(dest); } catch {}
         // Aarzi error (timeout / adhoora download) ho to ek baar dobara try karo.
         if (isTransientDownloadError(e) && attempt === 0) { await sleep(1500); continue; }
@@ -1177,7 +1183,7 @@ async function downloadFolderItem(item, idx) {
   // Drive file ka openUrl — uc export + confirm form wala rasta (fetchSource).
   if (item.openUrl && /drive\.google\.com\/file\/d\//.test(item.openUrl)) {
     try { const rec = await fetchSource(item.openUrl); return rec.path; }
-    catch (e) { lastProblem = String(e.message || e); }
+    catch (e) { lastProblem = String(e.message || e); noteProblem(lastProblem); }
   }
   // Aakhri koshish: yt-dlp Drive file links samajhta hai aur confirm flow khud karta hai.
   if (item.openUrl && /drive\.google\.com\/file\/d\//.test(item.openUrl)) {
@@ -1198,7 +1204,7 @@ async function downloadFolderItem(item, idx) {
       }
     } catch (e) { lastProblem = String(e.message || e); }
   }
-  throw new Error(downloadFailedMessage(name, lastProblem));
+  throw new Error(downloadFailedMessage(name, primaryProblem || lastProblem));
 }
 
 
