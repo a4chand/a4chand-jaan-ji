@@ -122,7 +122,7 @@ Comment 3`,rows:Math.max(X.comments,X.commentText.split(`
   const [u,l]=_.useState(null);
   const [p,y]=_.useState(null);
   const [g,x]=_.useState({});
-  const [w,j]=_.useRef(!1);
+  const w=_.useRef(!1);
   const I=_.useCallback(async()=>{
     c(!0); d(null);
     try{ const F=await Ep("/api/auto-editor-campaigns"); r(Array.isArray(F)?F:[]); }
