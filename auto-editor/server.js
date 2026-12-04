@@ -809,6 +809,18 @@ async function makeSfx(plan, cutAt, totalDur, outWav) {
 const FORMATS = { '9:16': [1080, 1920], '16:9': [1920, 1080], '1:1': [1080, 1080] };
 const jobs = new Map();
 
+// RENDER QUEUE — ek waqt mein sirf ek ffmpeg render. Ek render ~400MB RSS leta hai
+// (1080x1920 HEVC source + heavy filter chain, locally measure kiya); do parallel renders
+// chhote Railway trial container ko OOM kar ke restart kar dete hain aur beech ki campaign
+// marr jati hai. Downloads parallel rehte hain — sirf render serialize hota hai, isliye
+// campaigns thodi slow ho sakti hain lekin complete hongi. Restart par queue reset (in-memory).
+let renderChain = Promise.resolve();
+function runJobLocked(job, inputPath) {
+  const task = renderChain.then(() => runJob(job, inputPath));
+  renderChain = task.then(() => {}, () => {});
+  return task;
+}
+
 async function runJob(job, inputPath) {
   job.status = 'processing';
   try {
@@ -1423,7 +1435,7 @@ async function runCampaign(camp) {
         const jobId = crypto.randomBytes(6).toString('hex');
         const job = { id: jobId, status: 'queued', plan, prompt, preset: null, template: plan.template, sourceType: 'campaign', duration: D, format: '9:16', createdAt: new Date().toISOString(), output: null, error: null, startOffset, bitrateCap: '8M', replaceAudioPath, replaceAudioStart, multiColorTitle: pack2.onScreenText };
         jobs.set(jobId, job);
-        await runJob(job, inputPath);
+        await runJobLocked(job, inputPath);
         if (job.status !== 'done') throw new Error(job.error || 'render failed');
         recItem.status = 'done'; recItem.output = job.output; recItem.outputSize = job.outputSize; recItem.jobId = jobId; recItem.planSteps = plan.steps;
       } catch (e) { recItem.status = 'error'; recItem.error = String(e.message || e).slice(0, 600); }
@@ -1517,7 +1529,7 @@ const server = http.createServer(async (req, res) => {
       const job = { id, status: 'queued', plan, prompt: fields.prompt || '', preset: fields.preset || null, template: plan.template, sourceType,
         duration: Math.min(120, Math.max(3, parseFloat(fields.duration) || 20)),
         format: FORMATS[fields.format] ? fields.format : '9:16', createdAt: new Date().toISOString(), output: null, error: null };
-      jobs.set(id, job); runJob(job, inputPath);
+      jobs.set(id, job); runJobLocked(job, inputPath);
       return json(res, 202, { jobId: id, status: job.status, plan });
     }
     // ---------------- V4 Campaign Mode routes ----------------
