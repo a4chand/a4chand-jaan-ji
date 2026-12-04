@@ -1048,7 +1048,10 @@ function pickAudioFor(itemName, brief, platformPref) {
     if (score > bestScore) { bestScore = score; best = a; }
   }
   if (!best) return null;
-  const pair = (brief.audios || []).filter(a => a.title && best.title && a.title.toLowerCase() === best.title.toLowerCase());
+  // Pair audios of the same song across platforms. Pasted briefs carry empty
+  // titles, so empty-title audios pair together (single-song brief) instead
+  // of collapsing `all` to [best] and hiding the other platform's audio.
+  const pair = (brief.audios || []).filter(a => (a.title && best.title && a.title.toLowerCase() === best.title.toLowerCase()) || (!a.title && !best.title));
   return { primary: best, all: pair.length ? pair : [best] };
 }
 const CAMPAIGN_TEMPLATES = ['cinematic-ultra', 'glitch-rgb', 'velocity-ramp', 'spread-out-reveal'];

@@ -155,12 +155,12 @@ Comment 3`,rows:Math.max(X.comments,X.commentText.split(`
     const mode=md||"detail";
     if(mode==="detail"){
       Z(null);
-      let det=g[F.id];
-      if(!det){ try{ det=await Promise.race([Ep("/api/auto-editor-campaigns/"+F.id),new Promise((_,rej)=>setTimeout(()=>rej(new Error("timeout")),2000))]); x(m=>({...m,[F.id]:det})); }catch(le){ det=null; } }
-      const st=(det&&det.settings)||F.settings||{};
-      const lv=(det&&det.liveDetail)||{};
-      try{ localStorage.setItem("a4s_open_campaign",JSON.stringify({editorCampaignId:F.editorCampaignId,name:F.name,briefName:F.briefName||"",briefUrl:F.briefUrl||"",settings:st,liveDetail:lv})); }catch(e){}
-      window.location.assign("/auto-editors");
+      if(p===F.id&&M==="detail"){ y(null); return; }
+      y(F.id); N("detail");
+      if(!g[F.id]){
+        try{ const le=await Ep("/api/auto-editor-campaigns/"+F.id); x(m=>({...m,[F.id]:le})); }
+        catch(le){ d(le instanceof Error?le.message:"Could not load campaign"); }
+      }
       return;
     }
     Z(null);
@@ -170,6 +170,15 @@ Comment 3`,rows:Math.max(X.comments,X.commentText.split(`
       try{ const le=await Ep("/api/auto-editor-campaigns/"+F.id); x(m=>({...m,[F.id]:le})); }
       catch(le){ d(le instanceof Error?le.message:"Could not load campaign"); }
     }
+  }
+  async function openEd(F){
+    Z(null);
+    let det=g[F.id];
+    if(!det){ try{ det=await Promise.race([Ep("/api/auto-editor-campaigns/"+F.id),new Promise((_,rej)=>setTimeout(()=>rej(new Error("timeout")),2000))]); x(m=>({...m,[F.id]:det})); }catch(le){ det=null; } }
+    const st=(det&&det.settings)||F.settings||{};
+    const lv=(det&&det.liveDetail)||{};
+    try{ localStorage.setItem("a4s_open_campaign",JSON.stringify({editorCampaignId:F.editorCampaignId,name:F.name,briefName:F.briefName||"",briefUrl:F.briefUrl||"",settings:st,liveDetail:lv})); }catch(e){}
+    window.location.assign("/auto-editors");
   }
   async function R(F){
     if(Q!==F.id){ Z(F.id); return; }
@@ -231,7 +240,7 @@ Comment 3`,rows:Math.max(X.comments,X.commentText.split(`
       vids.length===0
         ? h.jsx("div",{className:"text-muted-foreground",children:det.status==="done"?"Videos ka record nahi mila.":"Videos abhi render ho rahi hain — thodi der baad Refresh dabao."})
         : h.jsx("div",{className:"space-y-4",children:vids.map(videoCard)}),
-      h.jsx("button",{className:"border border-destructive/50 bg-destructive/10 px-3 py-2 text-xs font-bold text-destructive",onClick:()=>R(F),children:Q===F.id?"Confirm delete? Dobara dabao":"Delete campaign"})
+      h.jsxs("div",{className:"flex gap-2 flex-wrap",children:[h.jsx("button",{className:"border border-primary/50 bg-primary/10 px-3 py-2 text-xs font-bold text-primary",onClick:()=>openEd(F),children:"✏️ Editor mein kholo"}),h.jsx("button",{className:"border border-destructive/50 bg-destructive/10 px-3 py-2 text-xs font-bold text-destructive",onClick:()=>R(F),children:Q===F.id?"Confirm delete? Dobara dabao":"Delete campaign"})]})
     ]});
   };
   const videosBlock=F=>{
@@ -239,7 +248,7 @@ Comment 3`,rows:Math.max(X.comments,X.commentText.split(`
     if(!det) return h.jsx("div",{className:"text-muted-foreground",children:"Loading videos…"});
     const vids=mergeVids(det);
     if(vids.length===0) return h.jsx("div",{className:"text-muted-foreground",children:det.status==="done"?"Videos ka record nahi mila.":"Videos abhi render ho rahi hain — thodi der baad Refresh dabao."});
-    return h.jsx("div",{className:"space-y-3",children:vids.map((v,ix)=>{ const key=v.index??ix; const open=oV===F.id+":"+key; return h.jsxs("div",{key:key,className:"border border-border bg-background",children:[ h.jsxs("div",{className:"w-full px-3 py-2 flex items-center gap-2 cursor-pointer",onClick:()=>sOV(open?null:F.id+":"+key),children:[ h.jsx("div",{className:"flex-1 min-w-0 text-sm font-bold text-foreground truncate",children:"Video "+(key+1)+(v.durationSeconds?" — "+v.durationSeconds+"s":"")}), h.jsx("span",{className:"shrink-0 text-[11px] text-muted-foreground",children:v.status||""}), h.jsx("span",{className:"shrink-0 text-[11px] font-bold text-primary",children:open?"Close ▾":"Open ▸"}) ]}), open?h.jsx("div",{className:"border-t border-border p-3",children:videoCard(v,ix)}):null ]}); })});
+    return h.jsxs("div",{className:"space-y-3",children:[h.jsxs("div",{className:"flex items-center gap-3 border border-border bg-card px-3 py-2",children:[h.jsx(Fxe,{platform:"tiktok",size:28}),h.jsx("div",{className:"text-sm font-bold text-foreground truncate",children:F.name})]}),...vids.map((v,ix)=>{ const key=v.index??ix; const open=oV===F.id+":"+key; return h.jsxs("div",{key:key,className:"border border-border bg-background",children:[ h.jsxs("div",{className:"w-full px-3 py-2 flex items-center gap-2 cursor-pointer",onClick:()=>sOV(open?null:F.id+":"+key),children:[ h.jsx("div",{className:"flex-1 min-w-0 text-sm font-bold text-foreground truncate",children:"Video "+(key+1)+(v.durationSeconds?" — "+v.durationSeconds+"s":"")}), h.jsx("span",{className:"shrink-0 text-[11px] text-muted-foreground",children:v.status||""}), h.jsx("span",{className:"shrink-0 text-[11px] font-bold text-primary",children:open?"Close ▾":"Open ▸"}) ]}), open?h.jsx("div",{className:"border-t border-border p-3",children:videoCard(v,ix)}):null ]}); })]});
   };
   const rowCard=F=>{
     const [bl,bc]=badge(F);
@@ -250,11 +259,11 @@ Comment 3`,rows:Math.max(X.comments,X.commentText.split(`
           h.jsx("div",{className:"text-[11px] text-muted-foreground",children:(F.briefName?F.briefName+" • ":"")+(F.doneCount||0)+"/"+(F.totalCount||0)+" videos • "+new Date(F.createdAt).toLocaleString()})
         ]}),
         h.jsx("span",{className:"shrink-0 border px-2 py-1 text-[11px] font-bold "+bc,children:bl}),
-        h.jsx("button",{className:"shrink-0 border border-primary/50 bg-primary/10 px-2 py-1 text-[11px] font-bold text-primary",onClick:()=>D(F,"detail"),children:"Open ▸"}),
+        h.jsx("button",{className:"shrink-0 border border-primary/50 bg-primary/10 px-2 py-1 text-[11px] font-bold text-primary",onClick:()=>D(F,"detail"),children:p===F.id&&M==="detail"?"Close ▾":"Open ▸"}),
         h.jsx("button",{className:"shrink-0 border border-border bg-card px-2 py-1 text-[11px] font-bold text-foreground",onClick:()=>D(F,"videos"),children:p===F.id&&M==="videos"?"Close ▾":"Open Videos ▸"}),
         h.jsx("button",{className:"shrink-0 border border-destructive/50 bg-destructive/10 px-2 py-1 text-[11px] font-bold text-destructive",onClick:()=>R(F),children:Q===F.id?"Confirm?":"🗑 Delete"})
       ]}),
-      p===F.id?h.jsx("div",{className:"border-t border-border px-4 py-3 space-y-3 text-xs",children:videosBlock(F)}):null
+      p===F.id?h.jsx("div",{className:"border-t border-border px-4 py-3 space-y-3 text-xs",children:M==="detail"?detailBlock(F):videosBlock(F)}):null
     ]});
   };
   return h.jsxs(Bn,{title:"A4CHAND Auto Editor Storage",subtitle:"Saved campaigns — apni campaigns yahan dekho, videos dobara dekho/download karo",children:[
