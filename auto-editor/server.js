@@ -30,7 +30,7 @@ const TMP = path.join(ROOT, 'data', 'tmp');
 for (const d of [UPLOADS, OUTPUTS, TMP]) fs.mkdirSync(d, { recursive: true });
 const PORT = process.env.PORT || 3000;
 const MAX_UPLOAD = 500 * 1024 * 1024;
-const VERSION = '5.0.1-render-queue'; // bump on every editor change — /api/health se pata chalta hai kaunsi deploy live hai
+const VERSION = '5.0.2-720p'; // bump on every editor change — /api/health se pata chalta hai kaunsi deploy live hai
 // V3 fetch limits
 const MAX_FETCH = 200 * 1024 * 1024;          // 200MB cap for downloaded sources
 const FETCH_TIMEOUT = 120 * 1000;             // 120s per download / yt-dlp run
@@ -806,13 +806,17 @@ async function makeSfx(plan, cutAt, totalDur, outWav) {
 }
 
 // ---------------- Render ----------------
-const FORMATS = { '9:16': [1080, 1920], '16:9': [1920, 1080], '1:1': [1080, 1080] };
+// 720p output (user decision 2026-12-04: free option, reliable) — 1080x1920 par ek render
+// ~400MB RSS leta tha aur live container (~512MB) mein panel server ke saath OOM ho jata tha;
+// 720x1280 par frame buffers ~56% chhote, ffmpeg ~200MB, container mein fit hota hai.
+// FORMATS — render output resolution: 720p for all formats (9:16 vertical default).
+const FORMATS = { '9:16': [720, 1280], '16:9': [1280, 720], '1:1': [720, 720] };
 const jobs = new Map();
 
-// RENDER QUEUE — ek waqt mein sirf ek ffmpeg render. Ek render ~400MB RSS leta hai
+// RENDER QUEUE — ek waqt mein sirf ek ffmpeg render. Ek render 1080p par ~400MB RSS leta tha
 // (1080x1920 HEVC source + heavy filter chain, locally measure kiya); do parallel renders
 // chhote Railway trial container ko OOM kar ke restart kar dete hain aur beech ki campaign
-// marr jati hai. Downloads parallel rehte hain — sirf render serialize hota hai, isliye
+// marr jati hai. 720p output par ek render ~200MB leta hai. Downloads parallel rehte hain — sirf render serialize hota hai, isliye
 // campaigns thodi slow ho sakti hain lekin complete hongi. Restart par queue reset (in-memory).
 let renderChain = Promise.resolve();
 function runJobLocked(job, inputPath) {
@@ -1239,7 +1243,7 @@ async function mixSources(parts, tag) {
   parts.forEach((p, j) => { inputs.push('-i', p); });
   parts.forEach((p, j) => {
     const d = Math.max(1, metas[j].duration || 1);
-    filters.push(`[${j}:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,setsar=1,trim=duration=${d.toFixed(2)},setpts=PTS-STARTPTS[v${j}]`);
+    filters.push(`[${j}:v]scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=30,setsar=1,trim=duration=${d.toFixed(2)},setpts=PTS-STARTPTS[v${j}]`);
     vLabels.push(`[v${j}]`);
     if (metas[j].hasAudio) { filters.push(`[${j}:a]atrim=0:${d.toFixed(2)},asetpts=PTS-STARTPTS,aresample=48000[a${j}]`); }
     else { inputs.push('-f', 'lavfi', '-t', d.toFixed(2), '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000'); filters.push(`[${extra}:a]asetpts=PTS-STARTPTS[a${j}]`); extra++; }
