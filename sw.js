@@ -5,7 +5,7 @@
 // in the stale UI. v4 is network-first for navigations/HTML (always fresh
 // shell) and cache-first only for content-hashed /assets/* files (safe: the
 // filename changes on every new build).
-const CACHE_NAME = "a4chand-v4";
+const CACHE_NAME = "a4chand-v5";
 const SHELL = [
   "/",
   "/index.html",
@@ -62,7 +62,7 @@ self.addEventListener("fetch", (e) => {
     return;
   }
 
-  // Content-hashed assets: cache-first is safe (new build = new filename).
+  // Content-hashed assets: cache-first is safe (bundle filename changes per build (content hash) so old cached bundles are dropped).
   if (url.pathname.startsWith("/assets/")) {
     e.respondWith(
       caches.match(request).then((cached) => {
