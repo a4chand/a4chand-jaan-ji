@@ -29,10 +29,10 @@ const OUTPUTS = path.join(ROOT, 'outputs');
 const TMP = path.join(ROOT, 'data', 'tmp');
 for (const d of [UPLOADS, OUTPUTS, TMP]) fs.mkdirSync(d, { recursive: true });
 const PORT = process.env.PORT || 3000;
-const MAX_UPLOAD = 500 * 1024 * 1024;
-const VERSION = '5.0.2-720p'; // bump on every editor change — /api/health se pata chalta hai kaunsi deploy live hai
+const MAX_UPLOAD = 2 * 1024 * 1024 * 1024; // 2GB — user ki taraf se koi size cap nahi (Drive par jitna marzi); container disk hi asal ceiling hai
+const VERSION = '5.0.3-drive'; // bump on every editor change — /api/health se pata chalta hai kaunsi deploy live hai
 // V3 fetch limits
-const MAX_FETCH = 200 * 1024 * 1024;          // 200MB cap for downloaded sources
+const MAX_FETCH = 2 * 1024 * 1024 * 1024;          // 2GB cap for downloaded sources — 200MB wala cap hata diya (user: jitna marzi)
 const FETCH_TIMEOUT = 120 * 1000;             // 120s per download / yt-dlp run
 const ALLOW_LOCAL_SOURCE = process.env.ALLOW_LOCAL_SOURCE === '1'; // TEST-ONLY SSRF override
 
@@ -498,7 +498,7 @@ function downloadHttp(urlStr, dest, redirectsLeft = 5) {
       const out = fs.createWriteStream(dest);
       let bytes = 0;
       const expected = parseInt(resp.headers['content-length'] || '', 10) || 0;
-      resp.on('data', c => { bytes += c.length; if (bytes > MAX_FETCH) { req.destroy(new Error('File too large (max 200MB)')); } });
+      resp.on('data', c => { bytes += c.length; if (bytes > MAX_FETCH) { req.destroy(new Error('File too large (max 2GB — is se badi file Drive/Dropbox par rakho aur uska link do)')); } });
       resp.pipe(out);
       out.on('finish', () => out.close(() => {
         // Server ne poori file bheje baghair connection band kar di (truncated
@@ -521,12 +521,28 @@ function extractDriveId(urlStr) {
   return null;
 }
 function isDriveFolder(urlStr) { return /drive\.google\.com\/drive\/folders\//.test(String(urlStr || '')); }
+// Dropbox share link -> seedha download link (dl.dropboxusercontent.com).
+// /s/ aur /scl/fi/ file links; /sh/ aur /scl/fo/ folder links hain.
+function normalizeDropboxUrl(urlStr) {
+  const s = String(urlStr || '').trim();
+  const m = s.match(/^https?:\/\/(?:www\.)?dropbox\.com\/(scl\/fi\/[^?#]+|s\/[^?#]+)/i);
+  if (m) {
+    let rlkey = '';
+    try { const q = new URL(s).searchParams.get('rlkey'); if (q) rlkey = '?rlkey=' + encodeURIComponent(q); } catch {}
+    return 'https://dl.dropboxusercontent.com/' + m[1] + rlkey;
+  }
+  if (/^https?:\/\/dl\.dropboxusercontent\.com\//i.test(s)) return s;
+  return null;
+}
+function isDropboxUrl(urlStr) { return /dropbox\.com|dropboxusercontent\.com/i.test(String(urlStr || '')); }
+function isDropboxFolder(urlStr) { return /dropbox\.com\/(sh|scl\/fo)\//.test(String(urlStr || '')); }
 function detectSourceType(urlStr) {
   const s = String(urlStr || '');
   let host = '';
   try { host = new URL(s).hostname.toLowerCase(); } catch { return 'invalid'; }
   if (/(^|\.)youtube\.com$/.test(host) || host === 'youtu.be' || /(^|\.)youtube-nocookie\.com$/.test(host)) return 'youtube';
   if (host === 'drive.google.com' || host === 'drive.usercontent.google.com') return 'drive';
+  if (host === 'dropbox.com' || host === 'www.dropbox.com' || host === 'dl.dropboxusercontent.com') return 'dropbox';
   return 'direct';
 }
 // Parse Google Drive's virus-scan confirm form (action + hidden inputs) from an HTML interstitial.
@@ -583,18 +599,19 @@ function downloadProblem(file, contentType) {
 // Aakhri error — file ka naam + saaf wajah + kya karna hai.
 // (Fallback ke andar wala message bhi yahi format use karta hai — dohri
 // wrapping na ho, is liye andar wala prefix/suffix pehle hata lo.)
-function downloadFailedMessage(name, reason) {
+function downloadFailedMessage(name, reason, shareHint) {
   let r = String(reason || 'video download nahi hui').slice(0, 400);
   r = r.replace(/^Video "[^"]*" download nahi hui:\s*/, '');
   r = r.replace(/\s*— Drive mein file ko "Anyone with the link" \(Viewer\) share karo ya doosri file try karo$/, '');
-  return 'Video "' + name + '" download nahi hui: ' + r + ' — Drive mein file ko "Anyone with the link" (Viewer) share karo ya doosri file try karo';
+  r = r.replace(/\s*— Dropbox mein file ko "Anyone with the link" share karo ya doosri file try karo$/, '');
+  return 'Video "' + name + '" download nahi hui: ' + r + ' — ' + (shareHint || 'Drive mein file ko "Anyone with the link" (Viewer) share karo ya doosri file try karo');
 }
 function runYtdlp(urlStr, outTemplate) {
   return new Promise(async (resolve, reject) => {
     if (!YTDLP_BIN) await detectYtdlpOnce();
     if (!YTDLP_BIN) return reject(new Error('yt-dlp is not installed on the server (needed for YouTube/page links)'));
     const args = ['-f', 'bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720][ext=mp4]/best[height<=720]',
-      '--merge-output-format', 'mp4', '--max-filesize', '200M', '--no-playlist', '--socket-timeout', '30',
+      '--merge-output-format', 'mp4', '--no-playlist', '--socket-timeout', '30',
       '--retries', '3', '-o', outTemplate, urlStr];
     const p = spawn(YTDLP_BIN, args);
     let err = '';
@@ -621,6 +638,13 @@ async function fetchSource(urlStr) {
     const found = fs.readdirSync(UPLOADS).find(f => f.startsWith(id + '.'));
     if (!found) throw new Error('yt-dlp finished but no file was downloaded');
     filePath = path.join(UPLOADS, found); originalName = found;
+  } else if (type === 'dropbox') {
+    // Single video: fetchDropbox ka proven file-link rasta (dl=1 direct download).
+    // Folder link yahan nahi — campaign flow mein fetchDropbox folder zip use karta hai.
+    if (isDropboxFolder(raw)) throw new Error('That is a Dropbox FOLDER link — share a single file link instead (campaign ke liye folder link alag se support hai)');
+    const db = await fetchDropbox(raw, 'single-' + id);
+    if (!db.singlePath) throw new Error('That Dropbox link did not give a video file');
+    filePath = db.singlePath; originalName = decodeURIComponent(path.basename(new URL(raw).pathname) || 'dropbox-video.mp4');
   } else if (type === 'drive') {
     if (isDriveFolder(raw)) throw new Error('That is a Drive FOLDER link — please share a single public FILE link instead');
     const fid = extractDriveId(raw);
@@ -677,7 +701,7 @@ async function fetchSource(urlStr) {
     }
   }
   const st = fs.statSync(filePath);
-  if (st.size > MAX_FETCH) { fs.unlinkSync(filePath); throw new Error('File too large (max 200MB)'); }
+  if (st.size > MAX_FETCH) { fs.unlinkSync(filePath); throw new Error('File too large (max 2GB)'); }
   if (st.size < 1024) { fs.unlinkSync(filePath); throw new Error('Downloaded file is empty or not a video'); }
   const meta = await probe(filePath);
   if (!meta.width) { try { fs.unlinkSync(filePath); } catch {} throw new Error('Downloaded file is not a real video (ffprobe found no video stream)'); }
@@ -1097,12 +1121,72 @@ async function fetchArtistInfluenceBrief(token) {
     cutSeconds: cutM ? parseFloat(cutM[1]) : 3, durationSeconds: 20, rawText: '',
   };
 }
+// ---------------- Brief reader: HAR link type ----------------
+// Brief sirf website link nahi hota — Google Doc, Drive file, Dropbox file,
+// seedhi .txt/.md file, Creator Influence page — sab se requirements padhni hain.
+function extractGoogleDocId(urlStr) {
+  const m = String(urlStr || '').match(/docs\.google\.com\/document\/d\/([a-zA-Z0-9_-]{10,})/);
+  return m ? m[1] : null;
+}
+function looksLikeHtmlPage(txt) { return /^\s*<!doctype html|<html[\s>]/i.test(String(txt || '').trimStart()); }
+// Drive file (Google Doc ya text file) se brief text nikalo.
+async function fetchDriveBriefText(urlStr) {
+  const docId = extractGoogleDocId(urlStr);
+  if (docId) {
+    const txt = await fetchTextUrl('https://docs.google.com/document/d/' + docId + '/export?format=txt', 6 * 1024 * 1024);
+    if (!txt || !txt.trim() || looksLikeHtmlPage(txt)) throw new Error('Google Doc khaali hai ya public nahi hai — Doc ko "Anyone with the link" (Viewer) share karo');
+    return txt;
+  }
+  if (isDriveFolder(urlStr)) {
+    // Folder link: andar brief wali file dhoondo (txt/md/Doc jaisi).
+    const files = await listDriveFolder(urlStr).catch(() => []);
+    const briefFile = files.find(f => /brief|requirement|readme|\.txt$|\.md$/i.test(f.name || ''));
+    if (briefFile) return fetchDriveBriefText('https://drive.google.com/file/d/' + briefFile.id + '/view');
+    throw new Error('Is Drive folder mein brief wali file (txt/md/Doc) nahi mili — brief file ka direct link do');
+  }
+  const fid = extractDriveId(urlStr);
+  if (!fid) throw new Error('Is Drive link ko samajh nahi saka — file ya Doc ka link do');
+  // Pehle uc export: .txt/.md file seedha text mein aati hai.
+  const txt = await fetchTextUrl('https://drive.google.com/uc?export=download&id=' + fid, 6 * 1024 * 1024).catch(() => '');
+  if (txt && txt.trim() && !looksLikeHtmlPage(txt) && !txt.includes('\0')) return txt;
+  // Warna viewer page se preview text nikalo (Drive .txt preview dikhata hai).
+  const html = await fetchTextUrl('https://drive.google.com/file/d/' + fid + '/view', 6 * 1024 * 1024);
+  const plain = stripHtml(html);
+  if (!plain || plain.length < 20) throw new Error('Is Drive file ko text mein nahi padha ja saka — Google Doc ya .txt file ka link do (file "Anyone with the link" share honi chahiye)');
+  return plain;
+}
+// Dropbox file link se brief text nikalo (sirf single file; folder nahi).
+async function fetchDropboxBriefText(urlStr) {
+  if (isDropboxFolder(urlStr)) throw new Error('Ye Dropbox FOLDER link hai — brief wali single file (txt/md) ka link do');
+  const direct = normalizeDropboxUrl(urlStr);
+  if (!direct) throw new Error('Is Dropbox link ko samajh nahi saka — single file ka link do');
+  const txt = await fetchTextUrl(direct, 6 * 1024 * 1024);
+  if (!txt || !txt.trim()) throw new Error('Dropbox file khaali hai ya public nahi hai — file ko "Anyone with the link" share karo');
+  if (looksLikeHtmlPage(txt)) {
+    const plain = stripHtml(txt);
+    if (!plain || plain.length < 20) throw new Error('Dropbox file ko text mein nahi padha ja saka — .txt/.md file ka link do');
+    return plain;
+  }
+  return txt;
+}
 async function readBrief(briefUrl, briefText) {
   if (briefUrl) {
     const u = new URL(briefUrl);
     await assertPublicUrl(u);
     const m = u.pathname.match(/\/brief\/([A-Za-z0-9_-]{12,})/);
     if (/creatorbrief\.artistinfluence\.com$/i.test(u.hostname) && m) return fetchArtistInfluenceBrief(m[1]);
+    // Google Doc / Drive file / Drive folder link se brief padho.
+    if (extractGoogleDocId(briefUrl) || /drive\.google\.com\/file\/d\//i.test(briefUrl) || /drive\.google\.com\/uc\?/i.test(briefUrl) || isDriveFolder(briefUrl)) {
+      return parseBriefText(await fetchDriveBriefText(briefUrl), briefUrl);
+    }
+    // Dropbox file link se brief padho.
+    if (isDropboxUrl(briefUrl)) {
+      return parseBriefText(await fetchDropboxBriefText(briefUrl), briefUrl);
+    }
+    // Seedhi .txt/.md/.csv file link — text seedha padho.
+    if (/\.(txt|md|csv)$/i.test(u.pathname)) {
+      return parseBriefText(await fetchTextUrl(briefUrl, 6 * 1024 * 1024), briefUrl);
+    }
     const html = await fetchTextUrl(briefUrl);
     return parseBriefText(stripHtml(html), briefUrl);
   }
@@ -1264,7 +1348,7 @@ async function fetchDropbox(urlStr, campId) {
     const dest = path.join(UPLOADS, 'drop-' + recId + '.mp4');
     const info = await downloadHttp(direct, dest);
     const problem = downloadProblem(dest, info.contentType);
-    if (problem) { try { fs.unlinkSync(dest); } catch {} throw new Error(downloadFailedMessage('Dropbox file', problem)); }
+    if (problem) { try { fs.unlinkSync(dest); } catch {} throw new Error(downloadFailedMessage('Dropbox file', problem, 'Dropbox mein file ko "Anyone with the link" share karo ya doosri file try karo')); }
     const meta = await probe(dest);
     if (!meta.width) { try { fs.unlinkSync(dest); } catch {} throw new Error('That Dropbox link did not give a video file'); }
     return { items: [], singlePath: dest };
@@ -1288,7 +1372,7 @@ function runYtdlpSearch(query, count, campId) {
     if (!YTDLP_BIN) return reject(new Error('yt-dlp is not installed (needed for video search)'));
     const tmpl = path.join(UPLOADS, 'search-' + campId + '-%(autoincrement)s.%(ext)s');
     const args = ['-f', 'bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720]/best', '--merge-output-format', 'mp4',
-      '--max-filesize', '200M', '--socket-timeout', '30', '--retries', '2', '-o', tmpl, 'ytsearch' + count + ':' + query];
+      '--socket-timeout', '30', '--retries', '2', '-o', tmpl, 'ytsearch' + count + ':' + query];
     const p = spawn(YTDLP_BIN, args); let err = '';
     const killer = setTimeout(() => { p.kill('SIGKILL'); reject(new Error('Video search timed out')); }, FETCH_TIMEOUT * 2);
     p.stderr.on('data', d => { err = (err + d.toString()).slice(-2000); });
