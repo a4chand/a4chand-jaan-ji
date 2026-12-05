@@ -73730,12 +73730,28 @@ var drive_default = (() => {
       let legacy = null;
       if (!accounts.length) legacy = await getDriveTokenRow(req.user.id);
       const def = accounts[0] || null;
+      // Har account ki asal storage (Total / Used / Remaining) Google se lo —
+      // token refresh bhi isi mein hota hai. Ek account fail ho to uska quota
+      // null rehta hai (page par "Storage info nahi mil saki" dikhega), baaqi
+      // accounts par koi asar nahi.
+      const accountsWithQuota = await Promise.all(accounts.map(async (a) => {
+        const base = { id: a.id, email: a.drive_email || "", label: a.label || a.drive_email || "", isDefault: !!a.is_default, connected: !!a.refresh_token, updatedAt: a.updated_at ? new Date(a.updated_at).toISOString() : "" };
+        try {
+          const token = await getDriveAccessTokenForAccount(a);
+          if (!token) return { ...base, quota: null };
+          const q = await driveLib.fetchDriveQuota(token);
+          return { ...base, quota: { limit: q.limit, usage: q.usage, usageInDrive: q.usageInDrive } };
+        } catch (err) {
+          logger.warn({ err, accountId: a.id }, "Drive quota fetch failed");
+          return { ...base, quota: null };
+        }
+      }));
       res.json({
         configured: cfg.configured,
         connected: accounts.length > 0 || !!(legacy && legacy.refresh_token),
         email: (def && def.drive_email) || (legacy && legacy.drive_email) || "",
         canConnect: true,
-        accounts: accounts.map((a) => ({ id: a.id, email: a.drive_email || "", label: a.label || a.drive_email || "", isDefault: !!a.is_default, connected: !!a.refresh_token, updatedAt: a.updated_at ? new Date(a.updated_at).toISOString() : "" })),
+        accounts: accountsWithQuota,
       });
     } catch (err) {
       logger.error({ err }, "Drive status failed");
@@ -73777,8 +73793,12 @@ var drive_default = (() => {
       try { const u = await driveLib.fetchDriveUser(t.accessToken); email = u.email || ""; } catch { /* email is optional */ }
       // Multi-Drive: naya account add karo (ya usi email ka token update karo).
       // Legacy drive_tokens bhi update rakho taake purana code chalta rahe.
-      await saveDriveAccount(st.userId, { refreshToken: t.refreshToken, accessToken: t.accessToken, expiresIn: t.expiresIn, email });
+      const accountId = await saveDriveAccount(st.userId, { refreshToken: t.refreshToken, accessToken: t.accessToken, expiresIn: t.expiresIn, email });
       try { await saveDriveTokens(st.userId, { refreshToken: t.refreshToken, accessToken: t.accessToken, expiresIn: t.expiresIn, email }); } catch { /* legacy best-effort */ }
+      // Connect notification — sirf is user ko (actor nahi, warna
+      // notifyPanelUsers actor ko skip kar deta hai). Bell + APK push, waisa
+      // hi rasta jaisa campaign-ready notification ka hai.
+      notifyPanelUsers({ section: "drive", kind: "drive_connected", title: `✅ Google Drive connect ho gayi — ${email || "aapki Drive"} ab save ke liye tayyar hai.`, body: "Aapki videos aur data ab is Drive par save honge.", itemName: email || "", refType: "drive_account", refId: accountId, dedupeKey: `drive_connected:${accountId || st.userId}:${Date.now()}`, recipientIds: [st.userId] });
       logger.info({ userId: st.userId, email }, "Google Drive connected");
       res.redirect("/drive-connect?drive=connected");
     } catch (err) {
@@ -73802,11 +73822,17 @@ var drive_default = (() => {
           // Default gaya to sab se purana baaqi account default banao.
           await db.execute(sql`UPDATE "drive_accounts" SET "is_default" = true WHERE "id" = (SELECT "id" FROM "drive_accounts" WHERE "user_id" = ${req.user.id} ORDER BY "id" ASC LIMIT 1)`);
         }
+        // Disconnect notification — sirf is user ko (actor nahi).
+        notifyPanelUsers({ section: "drive", kind: "drive_disconnected", title: `⚠️ Google Drive disconnect ho gayi — ${acct.drive_email || "aapki Drive"} ab save ke liye istemal nahi hogi.`, body: "Uploads ab is Drive par nahi jayengi.", itemName: acct.drive_email || "", refType: "drive_account", refId: accountId, dedupeKey: `drive_disconnected:${accountId}:${Date.now()}`, recipientIds: [req.user.id] });
         res.json({ ok: true });
         return;
       }
+      const allAccts = await getDriveAccounts(req.user.id);
       await db.execute(sql`DELETE FROM "drive_accounts" WHERE "user_id" = ${req.user.id}`);
       await db.execute(sql`DELETE FROM "drive_tokens" WHERE "user_id" = ${req.user.id}`);
+      for (const a of allAccts) {
+        notifyPanelUsers({ section: "drive", kind: "drive_disconnected", title: `⚠️ Google Drive disconnect ho gayi — ${a.drive_email || "aapki Drive"} ab save ke liye istemal nahi hogi.`, body: "Uploads ab is Drive par nahi jayengi.", itemName: a.drive_email || "", refType: "drive_account", refId: a.id, dedupeKey: `drive_disconnected:${a.id}:${Date.now()}`, recipientIds: [req.user.id] });
+      }
       res.json({ ok: true });
     } catch (err) {
       logger.error({ err }, "Drive disconnect failed");

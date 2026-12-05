@@ -77,6 +77,19 @@ export async function refreshAccessToken({ clientId, clientSecret, refreshToken 
   };
 }
 
+// GET https://www.googleapis.com/drive/v3/about?fields=storageQuota —
+// Total / Used / Remaining for the connected Drive (limit null = unlimited).
+export async function fetchDriveQuota(accessToken) {
+  const res = await fetch(`${apiBase()}/about?fields=storageQuota`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!res.ok) throw new Error(`Drive quota failed (${res.status})`);
+  const j = await res.json();
+  const q = j.storageQuota || {};
+  return { limit: q.limit || null, usage: q.usage || "0", usageInDrive: q.usageInDrive || null };
+}
+
 // GET https://www.googleapis.com/drive/v3/about?fields=user — the connected account.
 export async function fetchDriveUser(accessToken) {
   const res = await fetch(`${apiBase()}/about?fields=user`, {
