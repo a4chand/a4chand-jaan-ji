@@ -73749,7 +73749,14 @@ var drive_default = (() => {
       if (!cfg.configured) { res.status(400).json({ error: "Google Drive setup baaki hai — Railway mein GOOGLE_DRIVE_CLIENT_ID aur GOOGLE_DRIVE_CLIENT_SECRET dalna hai." }); return; }
       const state = randomBytes(16).toString("hex");
       driveOAuthStates.set(state, { userId: req.user.id, expiresAt: Date.now() + 10 * 60 * 1000 });
-      res.redirect(driveLib.buildAuthUrl({ clientId: cfg.clientId, redirectUri: cfg.redirectUri, state }));
+      const authUrl = driveLib.buildAuthUrl({ clientId: cfg.clientId, redirectUri: cfg.redirectUri, state });
+      // FIX (2026-12-04): frontend fetch (Bearer token) ko 302 Location nahi
+      // mil sakta — redirect:"manual" par response opaque-redirect hota hai aur
+      // headers khaali hote hain. JSON mode (?json=1 ya Accept: application/json)
+      // mein URL JSON mein do; plain navigation pehle jaisa 302 hi rahega.
+      const wantsJson = (req.query && (req.query.json === "1" || req.query.json === "true")) || String((req.headers && req.headers.accept) || "").includes("application/json");
+      if (wantsJson) { res.json({ url: authUrl }); return; }
+      res.redirect(authUrl);
     } catch (err) {
       logger.error({ err }, "Drive auth start failed");
       res.status(500).json({ error: "Could not start Drive connect" });
