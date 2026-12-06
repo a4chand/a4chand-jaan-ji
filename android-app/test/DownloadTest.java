@@ -15,7 +15,7 @@ public class DownloadTest {
     private static int failures = 0;
 
     private static void check(String name, Object got, Object want) {
-        if (want.equals(got)) {
+        if (java.util.Objects.equals(got, want)) {
             System.out.println("PASS " + name + " -> " + got);
         } else {
             failures++;
@@ -106,6 +106,47 @@ public class DownloadTest {
                 MainActivity.fileNameFromDisposition(null, "fallback.apk"), "fallback.apk");
         check("disposition empty falls back",
                 MainActivity.fileNameFromDisposition("attachment", "fallback.apk"), "fallback.apk");
+
+        // Download progress text + pct (2026-12-05, fix 2).
+        check("progress pct half",
+                MainActivity.downloadProgressPct(500, 1000), 50);
+        check("progress pct zero total",
+                MainActivity.downloadProgressPct(500, 0), -1);
+        check("progress pct capped",
+                MainActivity.downloadProgressPct(1500, 1000), 100);
+        check("progress text mb",
+                MainActivity.downloadProgressText(5242880L, 10485760L), "5.0 MB / 10.0 MB (50%)");
+        check("progress text unknown total",
+                MainActivity.downloadProgressText(524288L, -1), "512.0 KB download ho raha hai…");
+        check("progress text zero",
+                MainActivity.downloadProgressText(0, 10485760L), "0 B / 10.0 MB (0%)");
+
+        // Open-in-app picker (2026-12-05, fix 3).
+        java.util.List<MainActivity.AppCandidate> ig = new java.util.ArrayList<>();
+        ig.add(new MainActivity.AppCandidate("com.android.chrome", "Chrome"));
+        ig.add(new MainActivity.AppCandidate("com.instagram.android", "Instagram"));
+        check("pick instagram skips chrome",
+                MainActivity.pickOpenInApp(ig, "com.a4chand.jaanji").pkg, "com.instagram.android");
+        check("pick instagram label",
+                MainActivity.pickOpenInApp(ig, "com.a4chand.jaanji").label, "Instagram");
+        java.util.List<MainActivity.AppCandidate> browsersOnly = new java.util.ArrayList<>();
+        browsersOnly.add(new MainActivity.AppCandidate("com.android.chrome", "Chrome"));
+        browsersOnly.add(new MainActivity.AppCandidate("org.mozilla.firefox", "Firefox"));
+        check("pick none when only browsers",
+                MainActivity.pickOpenInApp(browsersOnly, "com.a4chand.jaanji"), null);
+        check("pick null list",
+                MainActivity.pickOpenInApp(null, "com.a4chand.jaanji"), null);
+        java.util.List<MainActivity.AppCandidate> ownFirst = new java.util.ArrayList<>();
+        ownFirst.add(new MainActivity.AppCandidate("com.a4chand.jaanji", "A4CHAND"));
+        ownFirst.add(new MainActivity.AppCandidate("com.google.android.youtube", "YouTube"));
+        check("pick skips own package",
+                MainActivity.pickOpenInApp(ownFirst, "com.a4chand.jaanji").pkg,
+                "com.google.android.youtube");
+        java.util.List<MainActivity.AppCandidate> emptyLabel = new java.util.ArrayList<>();
+        emptyLabel.add(new MainActivity.AppCandidate("com.zhiliaoapp.musically", ""));
+        check("pick empty label falls back to pkg",
+                MainActivity.pickOpenInApp(emptyLabel, "com.a4chand.jaanji").label,
+                "com.zhiliaoapp.musically");
 
         if (failures > 0) {
             System.out.println(failures + " FAILURES");

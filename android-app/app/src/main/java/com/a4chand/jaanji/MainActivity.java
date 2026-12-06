@@ -15,6 +15,7 @@ import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
@@ -52,6 +53,7 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -200,10 +202,20 @@ public class MainActivity extends Activity {
                         Toast.makeText(MainActivity.this,
                                 "Download fail ho gaya, dobara try karein.",
                                 Toast.LENGTH_LONG).show();
+                        notifyDownloadFailed(
+                                (fileName == null || fileName.isEmpty()) ? "file" : fileName,
+                                "Download fail ho gaya, dobara try karein.");
                     }
                 });
                 return;
             }
+            // Blob downloads have no streamed progress — show the same
+            // ongoing notification (indeterminate) so the user sees the
+            // download in the shade, then a done/fail notification.
+            final int progressId = DOWNLOAD_NOTIF_ID.incrementAndGet();
+            final String progressName = (fileName == null || fileName.isEmpty())
+                    ? "file" : fileName;
+            postDownloadProgressIndeterminate(progressId, progressName);
             new Thread(new Runnable() {
                 @Override
                 public void run() {
@@ -214,11 +226,14 @@ public class MainActivity extends Activity {
                     runOnUiThread(new Runnable() {
                         @Override
                         public void run() {
+                            cancelDownloadProgress(progressId);
                             Toast.makeText(MainActivity.this,
                                     done ? "Download ho gaya: " + name
                                             : "Download fail ho gaya, dobara try karein.",
                                     Toast.LENGTH_LONG).show();
                             if (done) notifyDownloadComplete(name, saved, mime);
+                            else notifyDownloadFailed(name,
+                                    "Download fail ho gaya, dobara try karein.");
                         }
                     });
                 }
@@ -412,6 +427,14 @@ public class MainActivity extends Activity {
         s.setAllowUniversalAccessFromFileURLs(true);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
         s.setMediaPlaybackRequiresUserGesture(false);
+        // MOBILE FIT (2026-12-05): WebView must honor the page's viewport
+        // meta tag, otherwise it lays the panel out at a wide desktop
+        // width (~980px) and shows it zoomed-in/cropped on a phone —
+        // Editors (and every page) looks zoomed and never fits the
+        // screen. setUseWideViewPort makes the meta tag apply;
+        // setLoadWithOverviewMode zooms the page out to fit the width.
+        s.setUseWideViewPort(true);
+        s.setLoadWithOverviewMode(true);
         webView.addJavascriptInterface(new PanelBridge(), "A4PanelBridge");
         webView.addJavascriptInterface(new DownloadBridge(), "A4DownloadBridge");
         // ROOT CAUSE FIX (2026-11-29): this app previously had NO
@@ -715,19 +738,116 @@ public class MainActivity extends Activity {
         return true;
     }
 
-    /** "Open in Chrome" / "Open in app browser" / "Copy link" chooser. */
+    /** Known browser packages — excluded when looking for an "Open in
+     *  app" handler, so the extra chooser option is a real app
+     *  (Instagram, TikTok, YouTube, ...) and never just another
+     *  browser. */
+    private static final java.util.Set<String> BROWSER_PACKAGES =
+            new java.util.HashSet<>(java.util.Arrays.asList(
+                    "com.android.chrome", "com.chrome.beta", "com.chrome.dev",
+                    "com.chrome.canary", "com.android.browser",
+                    "org.mozilla.firefox", "org.mozilla.firefox_beta",
+                    "org.mozilla.fenix", "com.microsoft.emmx",
+                    "com.opera.browser", "com.opera.mini.native",
+                    "com.brave.browser", "com.samsung.android.samsunginternet",
+                    "com.duckduckgo.mobile.android", "com.vivaldi.browser",
+                    "com.yandex.browser", "com.tencent.mtt",
+                    "com.UCMobile.intl", "com.kiwibrowser.browser"));
+
+    /** One candidate app that can open a link (pure data — JVM-tested). */
+    static class AppCandidate {
+        final String pkg;
+        final String label;
+        AppCandidate(String pkg, String label) { this.pkg = pkg; this.label = label; }
+    }
+
+    /**
+     * OPEN-IN-APP (2026-12-05): pick the first non-browser app that can
+     * open this link (Instagram for an instagram.com link, TikTok,
+     * YouTube, ...). Returns null when no installed non-browser app
+     * handles it — then the chooser keeps its 3 options. Pure logic so
+     * the JVM test can cover it: candidates are (package, label) pairs
+     * in PackageManager order; our own package and known browsers are
+     * skipped. A candidate with an empty label falls back to its
+     * package name.
+     */
+    static AppCandidate pickOpenInApp(List<AppCandidate> candidates,
+            String ownPackage) {
+        if (candidates == null) return null;
+        for (AppCandidate c : candidates) {
+            if (c == null || c.pkg == null || c.pkg.isEmpty()) continue;
+            if (c.pkg.equals(ownPackage)) continue;
+            if (BROWSER_PACKAGES.contains(c.pkg)) continue;
+            String label = (c.label == null || c.label.isEmpty()) ? c.pkg : c.label;
+            return new AppCandidate(c.pkg, label);
+        }
+        return null;
+    }
+
+    /** Resolve the "Open in app" target for a link, or null. Needs the
+     *  <queries> block in AndroidManifest.xml (Android 11+ package
+     *  visibility), otherwise queryIntentActivities sees nothing. */
+    private AppCandidate resolveOpenInApp(Uri uri) {
+        try {
+            Intent probe = new Intent(Intent.ACTION_VIEW, uri);
+            List<ResolveInfo> infos = getPackageManager()
+                    .queryIntentActivities(probe, PackageManager.MATCH_DEFAULT_ONLY);
+            List<AppCandidate> cands = new ArrayList<>();
+            for (ResolveInfo ri : infos) {
+                if (ri == null || ri.activityInfo == null) continue;
+                String pkg = ri.activityInfo.packageName;
+                CharSequence label = null;
+                try { label = ri.loadLabel(getPackageManager()); } catch (Exception ignored) { }
+                cands.add(new AppCandidate(pkg, label == null ? "" : label.toString()));
+            }
+            return pickOpenInApp(cands, getPackageName());
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** Open the link directly in the resolved app. */
+    private void openInApp(Uri uri, String pkg) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+            intent.setPackage(pkg);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(intent);
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(this, "Ye app is link ko nahi khol saki.",
+                    Toast.LENGTH_LONG).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "Link nahi khul saka.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** "Open in Chrome" / "Open in app browser" / "Copy link" chooser —
+     *  plus "Open in <App>" first when an installed non-browser app can
+     *  handle the link (e.g. Instagram for an instagram.com link). */
     private void showLinkChooser(final Uri uri) {
         try {
             final String url = uri.toString();
-            final String[] options = {"Open in Chrome", "Open in app browser", "Copy link"};
+            final AppCandidate app = resolveOpenInApp(uri);
+            final List<String> opts = new ArrayList<>();
+            if (app != null) opts.add("Open in " + app.label);
+            opts.add("Open in Chrome");
+            opts.add("Open in app browser");
+            opts.add("Copy link");
+            final String[] options = opts.toArray(new String[0]);
+            final int appIndex = app != null ? 0 : -1;
             new AlertDialog.Builder(this)
                     .setTitle("Link kaise kholna hai?")
                     .setItems(options, new DialogInterface.OnClickListener() {
                         @Override
                         public void onClick(DialogInterface dialog, int which) {
-                            if (which == 0) {
+                            if (appIndex >= 0 && which == appIndex) {
+                                openInApp(uri, app.pkg);
+                                return;
+                            }
+                            int base = appIndex >= 0 ? 1 : 0;
+                            if (which == base) {
                                 openInChrome(uri);
-                            } else if (which == 1) {
+                            } else if (which == base + 1) {
                                 if (webView != null) webView.loadUrl(url);
                             } else {
                                 ClipboardManager cm = (ClipboardManager)
@@ -1125,26 +1245,21 @@ public class MainActivity extends Activity {
                                     "Download ho gaya: " + name,
                                     Toast.LENGTH_LONG).show();
                             notifyDownloadComplete(name, saved, type);
-                        } else if ("missing".equals(err)) {
-                            Toast.makeText(MainActivity.this,
-                                    "Ye file server par nahi mili — admin ko dobara upload karni hogi.",
-                                    Toast.LENGTH_LONG).show();
-                        } else if ("denied".equals(err)) {
-                            Toast.makeText(MainActivity.this,
-                                    "Login khatam ho gaya hai — dobara login karein, phir download karein.",
-                                    Toast.LENGTH_LONG).show();
-                        } else if ("network".equals(err)) {
-                            Toast.makeText(MainActivity.this,
-                                    "Internet/server se connect nahi ho saka — dobara try karein.",
-                                    Toast.LENGTH_LONG).show();
-                        } else if ("write".equals(err)) {
-                            Toast.makeText(MainActivity.this,
-                                    "File save nahi ho saki — phone storage check karein.",
-                                    Toast.LENGTH_LONG).show();
                         } else {
-                            Toast.makeText(MainActivity.this,
-                                    "Download nahi ho saka (" + err + ") — dobara try karein.",
-                                    Toast.LENGTH_LONG).show();
+                            String msg;
+                            if ("missing".equals(err)) {
+                                msg = "Ye file server par nahi mili — admin ko dobara upload karni hogi.";
+                            } else if ("denied".equals(err)) {
+                                msg = "Login khatam ho gaya hai — dobara login karein, phir download karein.";
+                            } else if ("network".equals(err)) {
+                                msg = "Internet/server se connect nahi ho saka — dobara try karein.";
+                            } else if ("write".equals(err)) {
+                                msg = "File save nahi ho saki — phone storage check karein.";
+                            } else {
+                                msg = "Download nahi ho saka (" + err + ") — dobara try karein.";
+                            }
+                            Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+                            notifyDownloadFailed(name, msg);
                         }
                     }
                 });
@@ -1225,22 +1340,30 @@ public class MainActivity extends Activity {
         os.flush();
     }
 
+    /** Progress line for a download — pure string logic, JVM-tested. */
+    static String downloadProgressText(long done, long total) {
+        if (total > 0) {
+            int pct = downloadProgressPct(done, total);
+            return formatMb(done) + " / " + formatMb(total) + " (" + pct + "%)";
+        }
+        return formatMb(done) + " download ho raha hai…";
+    }
+
+    /** 0-100 progress, or -1 when the total size is unknown. Pure logic. */
+    static int downloadProgressPct(long done, long total) {
+        if (total <= 0) return -1;
+        return (int) Math.min(100, (done * 100) / total);
+    }
+
     /** Ongoing download progress notification (1.17) — "X.X MB / Y.Y MB (NN%)". */
     private void postDownloadProgress(int id, String fileName, long done, long total) {
         try {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
-            String text;
-            int pct = -1;
-            if (total > 0) {
-                pct = (int) Math.min(100, (done * 100) / total);
-                text = formatMb(done) + " / " + formatMb(total) + " (" + pct + "%)";
-            } else {
-                text = formatMb(done) + " download ho raha hai…";
-            }
+            int pct = downloadProgressPct(done, total);
             Notification.Builder b = new Notification.Builder(this, PanelApp.CHANNEL_DOWNLOADS)
                     .setSmallIcon(android.R.drawable.stat_sys_download)
                     .setContentTitle("Download ho raha hai: " + fileName)
-                    .setContentText(text)
+                    .setContentText(downloadProgressText(done, total))
                     .setOngoing(true)
                     .setOnlyAlertOnce(true);
             if (pct >= 0) b.setProgress(100, pct, false);
@@ -1248,6 +1371,43 @@ public class MainActivity extends Activity {
             NotificationManager nm =
                     (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) nm.notify(id, b.build());
+        } catch (Exception ignored) { }
+    }
+
+    /** Indeterminate ongoing progress (blob/base64 downloads, whose size
+     *  is only known after the in-page fetch finishes). */
+    private void postDownloadProgressIndeterminate(int id, String fileName) {
+        try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+            Notification n = new Notification.Builder(this, PanelApp.CHANNEL_DOWNLOADS)
+                    .setSmallIcon(android.R.drawable.stat_sys_download)
+                    .setContentTitle("Download ho raha hai: " + fileName)
+                    .setContentText("Download ho raha hai…")
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                    .setProgress(0, 0, true)
+                    .build();
+            NotificationManager nm =
+                    (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.notify(id, n);
+        } catch (Exception ignored) { }
+    }
+
+    /** Failure notification for a download — the shade shows the reason,
+     *  so a failed download is visible even when the toast is missed. */
+    private void notifyDownloadFailed(String fileName, String reason) {
+        try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+            int id = DOWNLOAD_NOTIF_ID.incrementAndGet();
+            Notification n = new Notification.Builder(this, PanelApp.CHANNEL_DOWNLOADS)
+                    .setSmallIcon(android.R.drawable.stat_notify_error)
+                    .setContentTitle("Download nahi ho saka: " + fileName)
+                    .setContentText(reason)
+                    .setAutoCancel(true)
+                    .build();
+            NotificationManager nm =
+                    (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.notify(id, n);
         } catch (Exception ignored) { }
     }
 

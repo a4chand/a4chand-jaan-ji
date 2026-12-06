@@ -29,6 +29,20 @@
          reject it. -->
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
+    <!-- OPEN-IN-APP (2026-12-05): Android 11+ package visibility — without
+         this, queryIntentActivities() cannot see Instagram / TikTok /
+         YouTube (or any other installed app) for the "Open in app"
+         chooser option. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="http" />
+        </intent>
+    </queries>
     <application
         android:name=".PanelApp"
         android:allowBackup="true"
