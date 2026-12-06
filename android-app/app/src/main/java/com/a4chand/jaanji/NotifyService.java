@@ -7,6 +7,13 @@ import android.app.RemoteInput;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.PorterDuff;
+import android.graphics.PorterDuffXfermode;
+import android.graphics.Rect;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -15,6 +22,10 @@ import android.os.IBinder;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.HashSet;
 import java.util.Set;
 
@@ -29,7 +40,11 @@ import java.util.Set;
  * notification titled with the sender's name and the message preview as
  * its body — "<sender> ne aapko message kiya hai" — with Reply and
  * Mark as read actions, so messages arrive like WhatsApp even when the
- * app is backgrounded. Call invites post a high-priority incoming-call
+ * app is backgrounded. When the inbox row carries the sender's DP
+ * (actorAvatar), it is downloaded and shown as the notification's large
+ * icon instead of the app icon; a failed or slow download just falls
+ * back to the app icon, and the notification is never held up waiting
+ * for it. Call invites post a high-priority incoming-call
  * notification with Accept / Decline. Other fan-out notifications
  * (admin / slots / editors / draft orders, by section/kind) post a plain
  * notification on the admin channel, with no reply action.
@@ -255,6 +270,103 @@ public class NotifyService extends Service {
         if (nm != null) nm.notify(("call" + callId).hashCode(), b.build());
     }
 
+    /**
+     * Resolve a sender-avatar value from a notification row to an absolute
+     * URL, or null when there is none. Relative panel URLs ("/uploads/…",
+     * "/api/chat-v2/media/…") resolve against the panel base URL; absolute
+     * http(s) URLs pass through; anything else is ignored. Pure and static
+     * so the JVM test can cover it.
+     */
+    static String resolveAvatarUrl(String raw) {
+        if (raw == null) return null;
+        String v = raw.trim();
+        if (v.isEmpty()) return null;
+        if (v.startsWith("http://") || v.startsWith("https://")) return v;
+        if (v.startsWith("/")) return Config.BACKEND_URL + v;
+        return null;
+    }
+
+    /**
+     * Circular-crop a bitmap for use as a notification large icon.
+     * Returns a new square bitmap, or null for a null/empty source.
+     */
+    static Bitmap circleCropBitmap(Bitmap src) {
+        if (src == null) return null;
+        int size = Math.min(src.getWidth(), src.getHeight());
+        if (size <= 0) return null;
+        Bitmap out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(out);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        int x = (src.getWidth() - size) / 2;
+        int y = (src.getHeight() - size) / 2;
+        canvas.drawCircle(size / 2f, size / 2f, size / 2f, paint);
+        paint.setXfermode(new PorterDuffXfermode(PorterDuff.Mode.SRC_IN));
+        canvas.drawBitmap(src, new Rect(x, y, x + size, y + size), new Rect(0, 0, size, size), paint);
+        return out;
+    }
+
+    /**
+     * Download a sender DP for a notification row and return it as a
+     * circular-cropped large icon, or null when there is no avatar / the
+     * fetch fails / times out. Runs on the poll thread (never the UI
+     * thread): 4s connect+read timeout, 512 KB size cap, decoded
+     * downsampled to at most 256 px. Same-origin panel URLs are fetched
+     * with the panel Bearer token; absolute third-party URLs without it.
+     * Never throws — callers post the notification with the app icon
+     * when this returns null.
+     */
+    private Bitmap fetchAvatarBitmap(String rawAvatar) {
+        String urlStr = resolveAvatarUrl(rawAvatar);
+        if (urlStr == null) return null;
+        HttpURLConnection c = null;
+        try {
+            URL url = new URL(urlStr);
+            c = (HttpURLConnection) url.openConnection();
+            c.setConnectTimeout(4000);
+            c.setReadTimeout(4000);
+            c.setRequestProperty("Accept", "image/*");
+            if (urlStr.startsWith(Config.BACKEND_URL)) {
+                String tok = ApiClient.token(this);
+                if (tok != null && !tok.isEmpty()) {
+                    c.setRequestProperty("Authorization", "Bearer " + tok);
+                }
+            }
+            c.connect();
+            int code = c.getResponseCode();
+            if (code < 200 || code >= 300) return null;
+            InputStream in = c.getInputStream();
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            byte[] chunk = new byte[8192];
+            int n;
+            int total = 0;
+            while ((n = in.read(chunk)) != -1) {
+                total += n;
+                if (total > 512 * 1024) return null;
+                buf.write(chunk, 0, n);
+            }
+            try { in.close(); } catch (Exception ignored) { }
+            byte[] bytes = buf.toByteArray();
+            if (bytes.length == 0) return null;
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+            int maxDim = Math.max(opts.outWidth, opts.outHeight);
+            if (maxDim <= 0) return null;
+            opts.inJustDecodeBounds = false;
+            opts.inSampleSize = 1;
+            while (maxDim / opts.inSampleSize > 256) opts.inSampleSize *= 2;
+            Bitmap raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+            if (raw == null) return null;
+            Bitmap cropped = circleCropBitmap(raw);
+            raw.recycle();
+            return cropped;
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (c != null) c.disconnect();
+        }
+    }
+
     /** System notification for a Chat V2 message, with Reply / Mark as read. */
     private void postChatNotification(JSONObject n, String convId) {
         String from = n.optString("title", "A4CHAND");
@@ -262,7 +374,8 @@ public class NotifyService extends Service {
         String body = n.optString("body", "");
         if (body.isEmpty()) body = "New message";
         postNotification(PanelApp.CHANNEL_MSGS, convId,
-                String.valueOf(n.optLong("id", 0)), from, body, true, null);
+                String.valueOf(n.optLong("id", 0)), from, body, true, null,
+                fetchAvatarBitmap(n.optString("actorAvatar", null)));
     }
 
     /**
@@ -304,13 +417,66 @@ public class NotifyService extends Service {
         String title = n.optString("title", "A4CHAND Jaan ji");
         String body = n.optString("body", "");
         if (body.isEmpty()) body = title;
-        // Auto Editor campaign ready: tapping opens that campaign in Storage.
-        String openUrl = null;
-        if ("campaign-ready".equals(kind) && n.optLong("refId", 0) > 0) {
-            openUrl = Config.BACKEND_URL + "/auto-editor-storage?campaign=" + n.optLong("refId", 0);
-        }
+        // Tap opens the page the notification belongs to (see
+        // routeOpenUrl) — not just the panel home.
+        String openUrl = routeOpenUrl(section, kind, n.optLong("refId", 0));
         postNotification(channel, chatId,
-                String.valueOf(n.optLong("id", 0)), title, body, withActions, openUrl);
+                String.valueOf(n.optLong("id", 0)), title, body, withActions, openUrl,
+                fetchAvatarBitmap(n.optString("actorAvatar", null)));
+    }
+
+    /**
+     * Deep link opened when a fan-out notification is tapped. Pure and
+     * static so the JVM test can cover it. Every kind the server emits
+     * (see api-server notifyPanelUsers calls) maps to the page it
+     * belongs to: campaign-ready/saved -> that campaign in Storage,
+     * drive_connected/disconnected -> Drive Connect, editors_* ->
+     * Editors, slot_upload/slot_delete -> New Slots,
+     * approved_slot_upload/delete and slot_moved_to_approved ->
+     * Approved Slots,
+     * draft_order_shared -> Draft Orders, channel_post -> Channels,
+     * chat_v2_* -> Chat V2. Unknown kinds fall back to the section,
+     * and unknown sections return null (panel home).
+     */
+    static String routeOpenUrl(String section, String kind, long refId) {
+        if ("campaign-ready".equals(kind) || "campaign-saved".equals(kind)) {
+            if (refId > 0) {
+                return Config.BACKEND_URL + "/auto-editor-storage?campaign=" + refId;
+            }
+            return Config.BACKEND_URL + "/auto-editor-storage";
+        }
+        if ("drive_connected".equals(kind) || "drive_disconnected".equals(kind)) {
+            return Config.BACKEND_URL + "/drive-connect";
+        }
+        if ("editors_upload".equals(kind) || "editors_update".equals(kind)
+                || "editors_delete".equals(kind)) {
+            return Config.BACKEND_URL + "/editors";
+        }
+        if ("slot_upload".equals(kind) || "slot_delete".equals(kind)) {
+            return Config.BACKEND_URL + "/slots-items";
+        }
+        if ("approved_slot_upload".equals(kind) || "approved_slot_delete".equals(kind)
+                || "slot_moved_to_approved".equals(kind)) {
+            return Config.BACKEND_URL + "/approved-slots";
+        }
+        if ("draft_order_shared".equals(kind)) {
+            return Config.BACKEND_URL + "/draft-orders";
+        }
+        if ("channel_post".equals(kind)) {
+            return Config.BACKEND_URL + "/channels";
+        }
+        if ("chat_v2_call".equals(kind) || "chat_v2_message".equals(kind)) {
+            return Config.BACKEND_URL + "/chat-v2/index.html";
+        }
+        if ("editors".equals(section)) return Config.BACKEND_URL + "/editors";
+        if ("slots".equals(section)) return Config.BACKEND_URL + "/slots-items";
+        if ("approved-slots".equals(section)) return Config.BACKEND_URL + "/approved-slots";
+        if ("draft-orders".equals(section)) return Config.BACKEND_URL + "/draft-orders";
+        if ("drive".equals(section)) return Config.BACKEND_URL + "/drive-connect";
+        if ("auto-editors".equals(section)) return Config.BACKEND_URL + "/auto-editor-storage";
+        if ("channels".equals(section)) return Config.BACKEND_URL + "/channels";
+        if ("chat-v2".equals(section)) return Config.BACKEND_URL + "/chat-v2/index.html";
+        return null;
     }
 
     /**
@@ -325,7 +491,8 @@ public class NotifyService extends Service {
     }
 
     private void postNotification(String channel, String chatId, String notifId,
-                                  String title, String body, boolean withActions, String openUrl) {
+                                  String title, String body, boolean withActions, String openUrl,
+                                  Bitmap largeIcon) {
         final int notifyId = notifyIdFor(title, body, chatId);
         Intent open = new Intent(this, MainActivity.class);
         open.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -334,8 +501,13 @@ public class NotifyService extends Service {
         } else if (chatId != null && !chatId.isEmpty()) {
             open.putExtra(MainActivity.EXTRA_OPEN_URL, Config.BACKEND_URL + "/chat-v2/index.html");
         }
+        // Request code MUST be unique per notification (notifyId): every
+        // fan-out notification used to share requestCode 0 (empty
+        // chatId), so FLAG_UPDATE_CURRENT made tapping ANY of them open
+        // the NEWEST one's URL. Using notifyId keeps each tap on its
+        // own page.
         PendingIntent openPi = PendingIntent.getActivity(this,
-                (chatId == null ? 0 : chatId.hashCode()), open,
+                notifyId, open,
                 PendingIntent.FLAG_UPDATE_CURRENT
                         | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_IMMUTABLE : 0));
 
@@ -350,6 +522,10 @@ public class NotifyService extends Service {
                 .setSmallIcon(R.mipmap.ic_launcher)
                 .setContentIntent(openPi)
                 .setAutoCancel(true);
+        // Sender DP as the large icon when we have one; the small icon
+        // stays the app icon (Android requires it) and is the fallback
+        // when the sender has no DP or the download failed.
+        if (largeIcon != null) b.setLargeIcon(largeIcon);
 
         if (withActions && chatId != null && !chatId.isEmpty()) {
             int flags = PendingIntent.FLAG_UPDATE_CURRENT

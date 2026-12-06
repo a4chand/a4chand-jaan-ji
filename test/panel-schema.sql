@@ -230,6 +230,7 @@ CREATE TABLE IF NOT EXISTS "panel_notifications" (
   "recipient_user_id" integer NOT NULL,
   "actor_user_id" integer,
   "actor_name" text NOT NULL DEFAULT '',
+  "actor_avatar" text,
   "section" text NOT NULL,
   "kind" text NOT NULL,
   "title" text NOT NULL,

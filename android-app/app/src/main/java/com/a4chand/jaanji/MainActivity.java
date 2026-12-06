@@ -15,6 +15,7 @@ import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -22,7 +23,10 @@ import android.os.Environment;
 import android.os.Message;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
@@ -30,7 +34,11 @@ import android.webkit.PermissionRequest;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
@@ -71,6 +79,10 @@ public class MainActivity extends Activity {
     private static final int REQ_FILE_CHOOSER = 1002;
 
     private WebView webView;
+    // Splash overlay (1.17): branded loading screen until the first
+    // page finishes, so launch is never a blank white screen.
+    private View splashView;
+    private boolean splashHidden;
     // Pending WebView permission request, held while Android runtime
     // permissions are asked (see onPermissionRequest below).
     private PermissionRequest pendingPermissionRequest;
@@ -329,12 +341,66 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) { }
     }
 
+    /**
+     * SPLASH (1.17): simple branded loading screen — dark panel
+     * background, green "A4CHAND" + "Jaan ji" + "Loading…". Built in
+     * code (no layout XML) so the manual aapt2 build needs no extra
+     * resources. Hidden on the first onPageFinished, or on a load
+     * error (hideSplash), so it can never cover the panel or an
+     * error page forever.
+     */
+    private View buildSplashView() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER);
+        box.setBackgroundColor(Color.parseColor("#0B0F0E"));
+        int pad = (int) TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, 24, getResources().getDisplayMetrics());
+        box.setPadding(pad, pad, pad, pad);
+        TextView title = new TextView(this);
+        title.setText("A4CHAND");
+        title.setTextColor(Color.parseColor("#22C55E"));
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 34);
+        title.setTypeface(null, android.graphics.Typeface.BOLD);
+        title.setGravity(Gravity.CENTER);
+        TextView sub = new TextView(this);
+        sub.setText("Jaan ji");
+        sub.setTextColor(Color.parseColor("#E5E7EB"));
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        sub.setGravity(Gravity.CENTER);
+        TextView loading = new TextView(this);
+        loading.setText("Loading…");
+        loading.setTextColor(Color.parseColor("#9CA3AF"));
+        loading.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        loading.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = (int) TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, 8, getResources().getDisplayMetrics());
+        box.addView(title);
+        box.addView(sub, lp);
+        box.addView(loading, lp);
+        return box;
+    }
+
+    private void hideSplash() {
+        if (splashHidden) return;
+        splashHidden = true;
+        if (splashView != null) splashView.setVisibility(View.GONE);
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         purgeStaleNotificationsOnUpgrade();
         webView = new WebView(this);
-        setContentView(webView);
+        FrameLayout root = new FrameLayout(this);
+        root.addView(webView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        splashView = buildSplashView();
+        root.addView(splashView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        setContentView(root);
         WebSettings s = webView.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
@@ -494,9 +560,31 @@ public class MainActivity extends Activity {
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
+                hideSplash();
                 bridgeTokenFromLocalStorage(url);
                 injectLinkInterceptor();
                 syncSecureFlag();
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request,
+                    WebResourceError error) {
+                if (request != null && request.isForMainFrame()) {
+                    hideSplash();
+                    Toast.makeText(MainActivity.this,
+                            "Internet nahi hai ya server nahi khul raha — dobara try karein.",
+                            Toast.LENGTH_LONG).show();
+                }
+            }
+
+            @Override
+            @SuppressWarnings("deprecation")
+            public void onReceivedError(WebView view, int errorCode,
+                    String description, String failingUrl) {
+                hideSplash();
+                Toast.makeText(MainActivity.this,
+                        "Internet nahi hai ya server nahi khul raha — dobara try karein.",
+                        Toast.LENGTH_LONG).show();
             }
         });
         // DOWNLOAD (2026-12-04, 1.16): har download in-app fetch se
@@ -701,6 +789,14 @@ public class MainActivity extends Activity {
      *    which WebView hook a given Android version fires for a
      *    download-attribute link, and preventDefault stops the
      *    navigation so the native hooks cannot double-download;
+     *  - (1.17) the same listener also catches PLAIN same-origin
+     *    download links with no download attribute — Storage's
+     *    "Download Video" button is a bare <a href> to
+     *    /auto-editor-app/outputs/*.mp4, so it used to depend on
+     *    shouldOverrideUrlLoading/DownloadListener firing for a
+     *    video URL. isDl() mirrors the native isDownloadableFile
+     *    rule, so those taps now go straight to the authenticated
+     *    downloader too;
      *  - window.open is overridden the same way (Chat V2's "Open in
      *    Chrome" uses it; its return value is unused there, so null
      *    is safe);
@@ -719,6 +815,14 @@ public class MainActivity extends Activity {
             + "&&a.hostname!=='money-is-everything.up.railway.app';}catch(e){return false;}}"
             + "function isSpecial(u){return u.indexOf('tel:')===0||u.indexOf('mailto:')===0"
             + "||u.indexOf('intent:')===0||u.indexOf('geo:')===0;}"
+            + "function isDl(u){try{var a=document.createElement('a');a.href=u;"
+            + "if(a.hostname!=='money-is-everything.up.railway.app')return false;"
+            + "var p=(a.pathname||'').toLowerCase();"
+            + "if(p.indexOf('/uploads/')===0){var s=p.split('/').pop();var d=s.lastIndexOf('.');"
+            + "if(d<=0||d===s.length-1)return false;var x=s.slice(d+1);"
+            + "return x!=='html'&&x!=='htm';}"
+            + "if(p.indexOf('/auto-editor-app/outputs/')===0){"
+            + "return /\\.(mp4|webm|mov|mkv|avi|m4v)$/.test(p);}return false;}catch(e){return false;}}"
             + "function route(u){if(!u||typeof u!=='string')return;"
             + "if(isExt(u)||isSpecial(u)){try{window.A4PanelBridge.openExternal(u);}catch(e){}}"
             + "else{window.location.href=u;}}"
@@ -726,6 +830,10 @@ public class MainActivity extends Activity {
             + "var a=e.target&&e.target.closest?e.target.closest('a[href]'):null;"
             + "if(!a)return;var t=a.getAttribute('target');"
             + "if(a.hasAttribute('download')&&!isExt(a.href)&&!isSpecial(a.href)){"
+            + "e.preventDefault();e.stopPropagation();"
+            + "try{window.A4DownloadBridge.downloadUrl(a.href,a.getAttribute('download')||'');}"
+            + "catch(e2){window.location.href=a.href;}return;}"
+            + "if(!isExt(a.href)&&!isSpecial(a.href)&&isDl(a.href)){"
             + "e.preventDefault();e.stopPropagation();"
             + "try{window.A4DownloadBridge.downloadUrl(a.href,a.getAttribute('download')||'');}"
             + "catch(e2){window.location.href=a.href;}return;}"
@@ -749,9 +857,12 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * Is this navigation a download of a panel file? Same-origin only:
+     * Is this navigation a download of a panel file? Same-origin only.
      *  - /uploads/* (Editors & Updates APKs, slot files, images, docs,
-     *    videos) with a known file extension;
+     *    videos, audio — any uploaded file with an extension). /uploads/
+     *    never serves a page, and a missing file is caught by the
+     *    text/html SPA-fallback check in the downloader, so any
+     *    extension except a page (.html/.htm) is a download.
      *  - /auto-editor-app/outputs/* (Storage videos) with a video
      *    extension.
      * Videos are included on purpose: a <video> element's own playback
@@ -766,18 +877,18 @@ public class MainActivity extends Activity {
         if (!"money-is-everything.up.railway.app".equalsIgnoreCase(host)) return false;
         String lower = path.toLowerCase(Locale.ROOT);
         if (lower.startsWith("/uploads/")) {
-            return lower.endsWith(".apk") || lower.endsWith(".zip") || lower.endsWith(".pdf")
-                    || lower.endsWith(".doc") || lower.endsWith(".docx")
-                    || lower.endsWith(".xls") || lower.endsWith(".xlsx")
-                    || lower.endsWith(".txt") || lower.endsWith(".png")
-                    || lower.endsWith(".jpg") || lower.endsWith(".jpeg")
-                    || lower.endsWith(".webp")
-                    || lower.endsWith(".mp4") || lower.endsWith(".webm")
-                    || lower.endsWith(".mov");
+            String last = lower.substring("/uploads/".length());
+            int slash = last.lastIndexOf('/');
+            String name = slash >= 0 ? last.substring(slash + 1) : last;
+            int dot = name.lastIndexOf('.');
+            if (dot <= 0 || dot == name.length() - 1) return false;
+            String ext = name.substring(dot + 1);
+            return !"html".equals(ext) && !"htm".equals(ext);
         }
         if (lower.startsWith("/auto-editor-app/outputs/")) {
             return lower.endsWith(".mp4") || lower.endsWith(".webm")
-                    || lower.endsWith(".mov");
+                    || lower.endsWith(".mov") || lower.endsWith(".mkv")
+                    || lower.endsWith(".avi") || lower.endsWith(".m4v");
         }
         return false;
     }
@@ -928,6 +1039,9 @@ public class MainActivity extends Activity {
                 String fileName = startName;
                 Uri savedUri = null;
                 HttpURLConnection conn = null;
+                // Ongoing progress notification (1.17): the user sees MB
+                // downloaded / total while the file streams in.
+                final int progressId = DOWNLOAD_NOTIF_ID.incrementAndGet();
                 try {
                     conn = (HttpURLConnection) new URL(url).openConnection();
                     conn.setRequestMethod("GET");
@@ -975,7 +1089,22 @@ public class MainActivity extends Activity {
                         } else {
                             fileName = URLUtil.guessFileName(url, contentDisposition, mime);
                         }
-                        savedUri = streamToDownloads(fileName, mime, conn.getInputStream());
+                        final String progressName = fileName;
+                        final long totalBytes = conn.getContentLengthLong();
+                        postDownloadProgress(progressId, progressName, 0, totalBytes);
+                        savedUri = streamToDownloads(fileName, mime, conn.getInputStream(),
+                                totalBytes, new ProgressListener() {
+                            private long lastAt = 0;
+                            @Override
+                            public void onProgress(long done, long total) {
+                                long now = System.currentTimeMillis();
+                                // Throttle: at most ~2 updates/second,
+                                // plus the final 100% update.
+                                if (now - lastAt < 500 && done < total) return;
+                                lastAt = now;
+                                postDownloadProgress(progressId, progressName, done, total);
+                            }
+                        });
                         if (savedUri == null) problem = "write";
                     }
                 } catch (Exception e) {
@@ -990,6 +1119,7 @@ public class MainActivity extends Activity {
                 runOnUiThread(new Runnable() {
                     @Override
                     public void run() {
+                        cancelDownloadProgress(progressId);
                         if (err == null) {
                             Toast.makeText(MainActivity.this,
                                     "Download ho gaya: " + name,
@@ -1022,8 +1152,14 @@ public class MainActivity extends Activity {
         }).start();
     }
 
+    /** Bytes streamed so far, reported to the progress notification. */
+    private interface ProgressListener {
+        void onProgress(long done, long total);
+    }
+
     /** Streams the response body into the public Downloads folder. Returns the saved Uri, or null. */
-    private Uri streamToDownloads(String fileName, String mimeType, InputStream in) {
+    private Uri streamToDownloads(String fileName, String mimeType, InputStream in,
+            long totalBytes, ProgressListener listener) {
         if (in == null) return null;
         String name = (fileName == null || fileName.isEmpty())
                 ? "a4chand_" + System.currentTimeMillis() : fileName;
@@ -1043,7 +1179,7 @@ public class MainActivity extends Activity {
                 if (uri == null) return null;
                 os = getContentResolver().openOutputStream(uri);
                 if (os == null) return null;
-                copyStream(in, os);
+                copyStream(in, os, totalBytes, listener);
                 os.close();
                 os = null;
                 ContentValues done = new ContentValues();
@@ -1056,7 +1192,7 @@ public class MainActivity extends Activity {
                 if (!dir.exists()) dir.mkdirs();
                 java.io.File file = uniqueDownloadFile(dir, name);
                 os = new java.io.FileOutputStream(file);
-                copyStream(in, os);
+                copyStream(in, os, totalBytes, listener);
                 os.close();
                 os = null;
                 return Uri.fromFile(file);
@@ -1076,13 +1212,59 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static void copyStream(InputStream in, OutputStream os) throws IOException {
+    private static void copyStream(InputStream in, OutputStream os,
+            long total, ProgressListener listener) throws IOException {
         byte[] buf = new byte[8192];
         int n;
+        long done = 0;
         while ((n = in.read(buf)) != -1) {
             os.write(buf, 0, n);
+            done += n;
+            if (listener != null) listener.onProgress(done, total);
         }
         os.flush();
+    }
+
+    /** Ongoing download progress notification (1.17) — "X.X MB / Y.Y MB (NN%)". */
+    private void postDownloadProgress(int id, String fileName, long done, long total) {
+        try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
+            String text;
+            int pct = -1;
+            if (total > 0) {
+                pct = (int) Math.min(100, (done * 100) / total);
+                text = formatMb(done) + " / " + formatMb(total) + " (" + pct + "%)";
+            } else {
+                text = formatMb(done) + " download ho raha hai…";
+            }
+            Notification.Builder b = new Notification.Builder(this, PanelApp.CHANNEL_DOWNLOADS)
+                    .setSmallIcon(android.R.drawable.stat_sys_download)
+                    .setContentTitle("Download ho raha hai: " + fileName)
+                    .setContentText(text)
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true);
+            if (pct >= 0) b.setProgress(100, pct, false);
+            else b.setProgress(0, 0, true);
+            NotificationManager nm =
+                    (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.notify(id, b.build());
+        } catch (Exception ignored) { }
+    }
+
+    private void cancelDownloadProgress(int id) {
+        try {
+            NotificationManager nm =
+                    (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.cancel(id);
+        } catch (Exception ignored) { }
+    }
+
+    private static String formatMb(long bytes) {
+        if (bytes < 1024) return bytes + " B";
+        if (bytes < 1024 * 1024) {
+            return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
+        }
+        return String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0));
     }
 
     /** Completion notification for a finished download — tap opens the file (or the Downloads list). */

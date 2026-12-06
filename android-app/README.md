@@ -4,8 +4,8 @@ Thin native Android wrapper around the live A4CHAND Jaan ji panel
 (https://money-is-everything.up.railway.app). The WebView loads the live
 panel — web changes need no APK rebuild; only wrapper changes do.
 
-Package: `com.a4chand.jaanji` — current build: **1.13-notif404**
-(versionCode 14, see `app/src/main/AndroidManifest.xml`).
+Package: `com.a4chand.jaanji` — current build: **1.18-final**
+(versionCode 19, see `app/src/main/AndroidManifest.xml`).
 
 ## What the wrapper does
 
@@ -62,3 +62,18 @@ Output: `a4chand-jaanji-money.apk` (signed with the local debug keystore).
 - 1.12-vo-secure — `FLAG_SECURE` for view-once pages.
 - 1.13-notif404 — notification tap opens `/chat-v2/index.html` (was `/chat`,
   removed with Chat V1).
+- 1.14-notif404-v2 — notification 404 guard (stale `/chat` URLs rewritten,
+  stale notifications purged on upgrade).
+- 1.15-storage — Auto Editor Storage deep-link build (versionCode 16).
+- 1.16-downloadfix — in-app authenticated downloader (Bearer token +
+  MediaStore, DownloadManager removed), JS-bridge download intercept,
+  3-option external-link chooser (Chrome / in-app / Copy link).
+- 1.18-final — Chat V2 notifications show the sender's DP as the large icon (server actorAvatar + FCM avatar_url; NotifyService downloads it, circular-cropped, 4s timeout, app icon fallback).
+- 1.17-final — notification deep links for EVERY kind (campaign-ready/
+  saved → Storage campaign, drive_* → Drive Connect, editors_* →
+  Editors, slot_* → New Slots, approved_* → Approved Slots,
+  draft_order_shared → Draft Orders, channel_post → Channels), unique
+  PendingIntent per notification (tap opens its own page), download
+  progress notification (MB / total + %), /uploads/ any-extension
+  downloads, plain download-link interception in-page, branded splash
+  screen until first load + load-error toast.

@@ -56,6 +56,23 @@ public class DownloadTest {
                 MainActivity.isDownloadableFile(host, "/auto-editor-app/api/campaigns"), false);
         check("outputs json not download",
                 MainActivity.isDownloadableFile(host, "/auto-editor-app/outputs/list.json"), false);
+        check("outputs mkv",
+                MainActivity.isDownloadableFile(host, "/auto-editor-app/outputs/v.mkv"), true);
+
+        // 1.17: /uploads/ takes ANY uploaded file with an extension
+        // (gif/audio/docs/anything) — only pages are excluded.
+        check("uploads gif",
+                MainActivity.isDownloadableFile(host, "/uploads/pic.gif"), true);
+        check("uploads svg",
+                MainActivity.isDownloadableFile(host, "/uploads/icon.svg"), true);
+        check("uploads mp3",
+                MainActivity.isDownloadableFile(host, "/uploads/voice.mp3"), true);
+        check("uploads docx",
+                MainActivity.isDownloadableFile(host, "/uploads/file.docx"), true);
+        check("uploads html not download",
+                MainActivity.isDownloadableFile(host, "/uploads/page.html"), false);
+        check("uploads nested file",
+                MainActivity.isDownloadableFile(host, "/uploads/a/b/c.apk"), true);
 
         // Panel pages are never downloads.
         check("panel page not download",

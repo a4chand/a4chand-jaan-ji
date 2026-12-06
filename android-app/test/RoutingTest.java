@@ -17,7 +17,7 @@ public class RoutingTest {
     private static int failures = 0;
 
     private static void check(String name, Object got, Object want) {
-        if (want.equals(got)) {
+        if (want == null ? got == null : want.equals(got)) {
             System.out.println("PASS " + name + " -> " + got);
         } else {
             failures++;
@@ -56,6 +56,57 @@ public class RoutingTest {
                 PanelApp.CHANNEL_MSGS);
         check("chat msg w/o section actions",
                 NotifyService.routeWithActions("", "chat_v2_message"), true);
+
+        // Deep links (1.17): tapping a fan-out notification opens the
+        // page it belongs to, not just the panel home.
+        String base = "https://money-is-everything.up.railway.app";
+        check("campaign-ready opens campaign",
+                NotifyService.routeOpenUrl("auto-editors", "campaign-ready", 12),
+                base + "/auto-editor-storage?campaign=12");
+        check("campaign-saved opens campaign",
+                NotifyService.routeOpenUrl("auto-editors", "campaign-saved", 7),
+                base + "/auto-editor-storage?campaign=7");
+        check("campaign-ready w/o id opens storage",
+                NotifyService.routeOpenUrl("auto-editors", "campaign-ready", 0),
+                base + "/auto-editor-storage");
+        check("drive connected opens drive-connect",
+                NotifyService.routeOpenUrl("drive", "drive_connected", 3),
+                base + "/drive-connect");
+        check("drive disconnected opens drive-connect",
+                NotifyService.routeOpenUrl("drive", "drive_disconnected", 3),
+                base + "/drive-connect");
+        check("editors upload opens editors",
+                NotifyService.routeOpenUrl("editors", "editors_upload", 5),
+                base + "/editors");
+        check("editors delete opens editors",
+                NotifyService.routeOpenUrl("editors", "editors_delete", 5),
+                base + "/editors");
+        check("slot upload opens new slots",
+                NotifyService.routeOpenUrl("slots", "slot_upload", 9),
+                base + "/slots-items");
+        check("slot delete opens new slots",
+                NotifyService.routeOpenUrl("slots", "slot_delete", 9),
+                base + "/slots-items");
+        check("approved slot upload opens approved",
+                NotifyService.routeOpenUrl("approved-slots", "approved_slot_upload", 9),
+                base + "/approved-slots");
+        check("slot moved opens approved",
+                NotifyService.routeOpenUrl("slots", "slot_moved_to_approved", 9),
+                base + "/approved-slots");
+        check("draft shared opens draft orders",
+                NotifyService.routeOpenUrl("draft-orders", "draft_order_shared", 4),
+                base + "/draft-orders");
+        check("channel post opens channels",
+                NotifyService.routeOpenUrl("channels", "channel_post", 2),
+                base + "/channels");
+        check("call row opens chat v2",
+                NotifyService.routeOpenUrl("chat-v2", "chat_v2_call", 42),
+                base + "/chat-v2/index.html");
+        check("unknown kind falls back to section",
+                NotifyService.routeOpenUrl("editors", "something_new", 1),
+                base + "/editors");
+        check("unknown kind+section opens home",
+                NotifyService.routeOpenUrl("mystery", "something_new", 1), null);
 
         // Reply-spinner fix (2026-12-02): the id ReplyReceiver cancels
         // must be exactly the id NotifyService posted with, and unique
@@ -113,6 +164,27 @@ public class RoutingTest {
                 PanelApp.CHANNEL_ADMIN);
         check("payload row 3 is read (skipped by service)",
                 notifs.getJSONObject(2).optBoolean("isRead", false), true);
+
+        // Sender-DP avatar URL resolution (1.18): relative panel URLs
+        // resolve against the panel base URL, absolute URLs pass through,
+        // anything else is null (no large icon, app icon stays).
+        check("avatar relative /uploads resolves",
+                NotifyService.resolveAvatarUrl("/uploads/abc.png"),
+                Config.BACKEND_URL + "/uploads/abc.png");
+        check("avatar relative media resolves",
+                NotifyService.resolveAvatarUrl("/api/chat-v2/media/x.jpg"),
+                Config.BACKEND_URL + "/api/chat-v2/media/x.jpg");
+        check("avatar absolute https passes through",
+                NotifyService.resolveAvatarUrl("https://example.com/dp.png"),
+                "https://example.com/dp.png");
+        check("avatar null -> null",
+                NotifyService.resolveAvatarUrl(null) == null, true);
+        check("avatar empty -> null",
+                NotifyService.resolveAvatarUrl("") == null, true);
+        check("avatar blank -> null",
+                NotifyService.resolveAvatarUrl("   ") == null, true);
+        check("avatar bare relative -> null",
+                NotifyService.resolveAvatarUrl("uploads/abc.png") == null, true);
 
         if (failures > 0) {
             System.out.println(failures + " FAILURES");
