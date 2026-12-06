@@ -75439,7 +75439,7 @@ async function chatV2ShapeConversation(conv, me) {
     dpUrl: conv.dpUrl || null,
     peer,
     members: members.map((m) => ({ ...(chatV2PublicUser(userById.get(m.userId)) || { id: m.userId, username: "", name: "" }), role: m.role })),
-    lastMessage: last ? { id: last.id, body: last.body || "", mediaType: last.mediaType, senderId: last.senderId, senderName: userById.get(last.senderId)?.name || "", createdAt: last.createdAt } : null,
+    lastMessage: last ? { id: last.id, body: last.mediaType === "system" ? chatV2SystemDisplayText(last.body || "") : (last.body || ""), mediaType: last.mediaType, senderId: last.senderId, senderName: userById.get(last.senderId)?.name || "", createdAt: last.createdAt } : null,
     unreadCount: unread.get(conv.id) || 0,
     isFavorite: !!fav,
     isPinned,
@@ -75451,6 +75451,38 @@ var CHAT_V2_MEDIA_LABEL = { image: "Photo", video: "Video", audio: "Voice messag
 // Insert a message + fan out notifications (and, via notifyPanelUsers, an
 // FCM/data push attempt to offline recipients). @username tags narrow the
 // fan-out: when tagged members exist, ONLY they are notified.
+// ---------- Chat V2 system messages (2026-12-06, group management) ----------
+// Group membership events (add / remove) are real messages with mediaType
+// "system" so the added member — and everyone else — sees the event in the
+// thread when they open the group. The body is JSON {sys:"added"|"removed",
+// by:<actor id>, ids:[<target ids>], names:[<target names>],
+// text:"<plain sentence>"}: the frontend renders it as a centered grey
+// chip with viewer-aware text ("You were added to the group"), and the
+// chat-list preview shows the plain `text` (chatV2SystemDisplayText).
+// mediaType is a plain text column, so no migration is needed. Users can
+// NEVER send one: POST /messages coerces any mediaType outside
+// CHAT_V2_MEDIA_TYPES to "text", and "system" is deliberately not in it.
+function chatV2SystemBody(kind, actor, targets) {
+  const names = (targets || []).map((t) => t.name || t.username || "Someone");
+  const text = kind === "removed"
+    ? `${actor?.name || "Someone"} removed ${names.join(", ") || "someone"} from the group`
+    : `${actor?.name || "Someone"} added ${names.join(", ") || "someone"} to the group`;
+  return JSON.stringify({ sys: kind, by: actor?.id ?? null, ids: (targets || []).map((t) => t.id), names, text });
+}
+// Plain text for a system message body (chat-list preview + anywhere that
+// shows a body as text). Non-system bodies pass through unchanged.
+function chatV2SystemDisplayText(body) {
+  try { const o = JSON.parse(body || ""); if (o && o.sys && typeof o.text === "string") return o.text; } catch {}
+  return body || "";
+}
+async function chatV2InsertSystemMessage(conversationId, actor, kind, targets) {
+  try {
+    await db.insert(chatV2MessagesTable).values({
+      conversationId, senderId: actor.id, mediaType: "system",
+      body: chatV2SystemBody(kind, actor, targets),
+    });
+  } catch (e) { console.error("chatV2InsertSystemMessage failed:", e?.message || e); }
+}
 async function chatV2SendMessage(conversation, sender, input) {
   const body = typeof input.body === "string" ? input.body.trim() : "";
   const mediaType = CHAT_V2_MEDIA_TYPES.includes(input.mediaType) ? input.mediaType : "text";
@@ -75497,13 +75529,20 @@ async function chatV2SendMessage(conversation, sender, input) {
   const tagged = await chatV2ResolveMentions(body, memberIds, sender.id);
   const recipients = tagged.length > 0 ? tagged : memberIds.filter((id) => id !== sender.id);
   const preview = body ? body.slice(0, 200) : CHAT_V2_MEDIA_LABEL[mediaType] || "Message";
+  // (2026-12-06, group notifications): a GROUP message shows the GROUP
+  // name on top and the SENDER's name + message below — WhatsApp-style.
+  // Title = group name, body = "Sender: message", icon = sender's DP
+  // (actorAvatar from actorUser, unchanged). DMs keep title = sender name.
+  const isGroupMsg = conversation.type === "group";
+  const notifTitle = isGroupMsg ? (conversation.title || "Group") : sender.name;
+  const notifBody = isGroupMsg ? `${sender.name}: ${preview}` : preview;
   await notifyPanelUsers({
     actorUser: sender,
     section: "chat-v2",
     kind: "chat_v2_message",
-    title: sender.name,
-    body: preview,
-    itemName: conversation.type === "group" ? conversation.title || "Group" : sender.name,
+    title: notifTitle,
+    body: notifBody,
+    itemName: isGroupMsg ? conversation.title || "Group" : sender.name,
     refType: "chat_v2_conversation",
     refId: conversation.id,
     dedupeKey: `chat_v2_msg:${row.id}`,
@@ -76417,6 +76456,11 @@ var chatV2_default = (() => {
   // DELETE /conversations/:id — removes MY membership only; the other side
   // keeps the chat and its messages. A conversation I have no membership in
   // is unknown to me (404), so deleting twice yields 404 the second time.
+  // With ?forEveryone=1 (2026-12-06, group management): deletes a GROUP
+  // for EVERYONE — creator or admin only; all members, messages, reads,
+  // typing, pins, favorites and calls for the group are removed, so the
+  // group disappears from every member's list. DMs can never be deleted
+  // for everyone (400).
   router.delete("/conversations/:id", requireAuth, async (req, res) => {
     try {
       const me = req.user;
@@ -76434,6 +76478,34 @@ var chatV2_default = (() => {
       const mine = members.find((m) => m.userId === me.id);
       if (!mine) {
         res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const forEveryone = req.query.forEveryone === "1" || req.query.forEveryone === "true";
+      if (forEveryone) {
+        if (conv.type !== "group") {
+          res.status(400).json({ error: "Only groups can be deleted for everyone" });
+          return;
+        }
+        if (conv.createdBy !== me.id && mine.role !== "admin") {
+          res.status(403).json({ error: "Only the group creator or an admin can delete the group for everyone" });
+          return;
+        }
+        // Best-effort Drive cleanup for the group's message media + group
+        // DP (same helper the single-message delete uses) — a Drive
+        // failure never blocks the delete.
+        const msgs = await db.select().from(chatV2MessagesTable).where(eq(chatV2MessagesTable.conversationId, convId));
+        for (const m of msgs) { if (m.mediaUrl) { try { await chatV2DeleteDriveMediaByUrl(m.mediaUrl); } catch {} } }
+        if (conv.dpUrl) { try { await chatV2DeleteDriveMediaByUrl(conv.dpUrl); } catch {} }
+        const msgIds = msgs.map((m) => m.id);
+        if (msgIds.length) await db.delete(chatV2MessageReadsTable).where(inArray(chatV2MessageReadsTable.messageId, msgIds));
+        await db.delete(chatV2MessagesTable).where(eq(chatV2MessagesTable.conversationId, convId));
+        await db.delete(chatV2TypingTable).where(eq(chatV2TypingTable.conversationId, convId));
+        await db.delete(chatV2PinsTable).where(eq(chatV2PinsTable.conversationId, convId));
+        await db.delete(chatV2FavoritesTable).where(eq(chatV2FavoritesTable.conversationId, convId));
+        await db.delete(chatV2ConversationMembersTable).where(eq(chatV2ConversationMembersTable.conversationId, convId));
+        await db.delete(chatV2CallsTable).where(eq(chatV2CallsTable.conversationId, convId));
+        await db.delete(chatV2ConversationsTable).where(eq(chatV2ConversationsTable.id, convId));
+        res.json({ ok: true, conversationId: convId, deletedForEveryone: true });
         return;
       }
       await db.delete(chatV2ConversationMembersTable).where(eq(chatV2ConversationMembersTable.id, mine.id));
@@ -76548,6 +76620,10 @@ var chatV2_default = (() => {
       const fresh = resolved.filter((u) => !existingIds.has(u.id));
       if (fresh.length) {
         await db.insert(chatV2ConversationMembersTable).values(fresh.map((u) => ({ conversationId: conv.id, userId: u.id, role: "member" })));
+        // (2026-12-06) System message in the thread, so the added member
+        // AUTOMATICALLY sees the group + "you were added" when they open
+        // it — a phone notification alone left the thread empty.
+        await chatV2InsertSystemMessage(conv.id, me, "added", fresh);
         // Best-effort fan-out (never breaks the add): the group hears
         // who was added, including the new members themselves.
         try {
@@ -76570,6 +76646,78 @@ var chatV2_default = (() => {
     } catch (err) {
       logger.error({ err }, "Failed to add Chat V2 group members");
       res.status(500).json({ error: "Could not add members" });
+    }
+  });
+  // DELETE /conversations/:id/members/:userId — groups only, removes a
+  // member (creator or admin only; removing yourself = leave, which the
+  // existing DELETE /conversations/:id already does). (2026-12-06, group
+  // management — ported from the A4CHAND V2 clone, which had it first.)
+  router.delete("/conversations/:id/members/:userId", requireAuth, async (req, res) => {
+    try {
+      const me = req.user;
+      const convId = Number(req.params.id);
+      const userId = Number(req.params.userId);
+      if (!Number.isSafeInteger(convId) || convId <= 0 || !Number.isSafeInteger(userId) || userId <= 0) {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const [conv] = await db.select().from(chatV2ConversationsTable).where(eq(chatV2ConversationsTable.id, convId));
+      if (!conv || conv.type !== "group") {
+        res.status(404).json({ error: "Conversation not found" });
+        return;
+      }
+      const members = await chatV2ConversationMembers(convId);
+      const mine = members.find((m) => m.userId === me.id);
+      if (!mine) {
+        res.status(403).json({ error: "Not a member of this conversation" });
+        return;
+      }
+      if (conv.createdBy !== me.id && mine.role !== "admin") {
+        res.status(403).json({ error: "Only the group creator or an admin can remove members" });
+        return;
+      }
+      if (userId === conv.createdBy) {
+        res.status(400).json({ error: "The group creator cannot be removed" });
+        return;
+      }
+      const target = members.find((m) => m.userId === userId);
+      if (!target) {
+        res.status(404).json({ error: "Not a member of this group" });
+        return;
+      }
+      await db.delete(chatV2ConversationMembersTable).where(eq(chatV2ConversationMembersTable.id, target.id));
+      // (2026-12-06) The removed member loses pins/favorites for this
+      // group (same as leaving) and the group gets a system message +
+      // a notification for the REMAINING members. The removed member gets
+      // no notification row — the group simply vanishes for them, with no
+      // dead deep-link into a conversation they can no longer open.
+      await db.delete(chatV2PinsTable).where(and(eq(chatV2PinsTable.conversationId, conv.id), eq(chatV2PinsTable.userId, userId)));
+      await db.delete(chatV2FavoritesTable).where(and(eq(chatV2FavoritesTable.conversationId, conv.id), eq(chatV2FavoritesTable.userId, userId)));
+      const [targetUser] = await db.select().from(usersTable).where(eq(usersTable.id, userId));
+      const removedName = targetUser?.name || "Someone";
+      await chatV2InsertSystemMessage(conv.id, me, "removed", [{ id: userId, name: removedName }]);
+      try {
+        const remainingIds = members.filter((m) => m.userId !== userId).map((m) => m.userId);
+        if (remainingIds.length) {
+          await notifyPanelUsers({
+            actorUser: me,
+            section: "chat-v2",
+            kind: "chat_v2_members_removed",
+            title: conv.title || "Group",
+            body: `${me.name} removed ${removedName} from the group`,
+            itemName: conv.title || "Group",
+            refType: "chat_v2_conversation",
+            refId: conv.id,
+            dedupeKey: `chat_v2_members_removed:${conv.id}:${userId}:${Date.now()}`,
+            recipientIds: remainingIds
+          });
+        }
+      } catch {
+      }
+      res.json(await chatV2ShapeConversation(conv, me));
+    } catch (err) {
+      logger.error({ err }, "Failed to remove Chat V2 group member");
+      res.status(500).json({ error: "Could not remove member" });
     }
   });
   // GET /unread — Chat V2 unread counts ONLY (per-conversation + total).
