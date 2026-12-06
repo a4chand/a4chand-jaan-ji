@@ -137,6 +137,18 @@ export async function findOrCreateFolder(accessToken, name, parentId = null) {
   return created.id;
 }
 
+// Find ONE file by exact name inside a parent folder (or Drive root).
+// Returns the file id or null. Used for legacy caption .txt cleanup — the
+// .txt file id was not recorded before, so it is found by exact name inside
+// the campaign's own folder only (never a whole-folder delete).
+export async function findFileByName(accessToken, name, parentId = null) {
+  const q = `name='${escName(name)}' and trashed=false` +
+    (parentId ? ` and '${escName(parentId)}' in parents` : "");
+  const found = await driveJson(accessToken, `/files?q=${encodeURIComponent(q)}&fields=files(id,name)&spaces=drive&pageSize=10`);
+  if (found.files && found.files.length) return found.files[0].id;
+  return null;
+}
+
 export function sanitizeDriveName(name) {
   return String(name || "Campaign").replace(/[\\/:*?"<>|]/g, "-").replace(/\s+/g, " ").trim().slice(0, 100) || "Campaign";
 }
@@ -145,6 +157,74 @@ export function campaignFolderName(campaignName, createdAt) {
   const d = createdAt instanceof Date ? createdAt : new Date(createdAt || Date.now());
   const date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
   return `${sanitizeDriveName(campaignName)} — ${date}`;
+}
+
+// Create a resumable upload SESSION (init only — no bytes). The caller PUTs
+// the file to the returned sessionUrl in chunks, DIRECTLY to Google, so the
+// bytes never pass through Railway (no 502 on large uploads). The session URL
+// is an opaque capability — no auth header needed on the PUTs.
+export async function createResumableSession(accessToken, { name, mimeType, size, parents }) {
+  const init = await fetch(`${uploadBase()}/files?uploadType=resumable`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+      "X-Upload-Content-Type": mimeType,
+      "X-Upload-Content-Length": String(size),
+    },
+    body: JSON.stringify({ name, mimeType, parents }),
+    signal: AbortSignal.timeout(30000),
+  });
+  if (!init.ok) {
+    const t = await init.text().catch(() => "");
+    throw new Error(`Drive upload init failed (${init.status}): ${t.slice(0, 200)}`);
+  }
+  const sessionUrl = init.headers.get("location");
+  if (!sessionUrl) throw new Error("Drive upload init returned no session URL");
+  return { sessionUrl };
+}
+
+// Session URL allowlist (relay-chunk ke liye): sirf Google ke resumable
+// upload endpoint (ya test mein configured mock base) par PUT ho — SSRF nahi.
+export function isAllowedUploadSessionUrl(url) {
+  try {
+    const u = new URL(String(url || ""));
+    const base = new URL(uploadBase());
+    return u.origin === base.origin && u.pathname === base.pathname + "/files" && u.searchParams.get("uploadType") === "resumable" && !!u.searchParams.get("upload_id");
+  } catch { return false; }
+}
+
+// Read one file's metadata (id / name / size / mimeType / parents). Used to
+// verify a browser-direct upload really finished on the uploader's Drive
+// before the panel records it. With the drive.file scope this only ever
+// sees files the app itself created.
+export async function getFileMeta(accessToken, fileId) {
+  const res = await fetch(`${apiBase()}/files/${encodeURIComponent(fileId)}?fields=id,name,size,mimeType,parents`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!res.ok) {
+    const t = await res.text().catch(() => "");
+    const err = new Error(`Drive file check failed (${res.status}): ${t.slice(0, 200)}`);
+    err.status = res.status;
+    throw err;
+  }
+  return res.json();
+}
+
+// Best-effort delete of one Drive file (panel item deleted -> its Drive file
+// goes too, so the Drive does not fill with orphans). Never throws.
+export async function deleteDriveFile(accessToken, fileId) {
+  try {
+    const res = await fetch(`${apiBase()}/files/${encodeURIComponent(fileId)}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(20000),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 // Resumable upload of a local file. One PUT with the full content (videos are
@@ -180,6 +260,36 @@ export async function uploadLocalFile(accessToken, { name, mimeType, parents, fi
   try { json = JSON.parse(text); } catch { /* non-JSON */ }
   if (!put.ok) throw new Error(`Drive upload failed (${put.status}): ${(json && json.error && json.error.message) || text.slice(0, 200)}`);
   return { id: json.id, name: json.name || name, webViewLink: json.webViewLink || "", webContentLink: json.webContentLink || "", size: Number(json.size) || size };
+}
+
+// Upload a SMALL file (<=5MB) in ONE multipart request — no resumable
+// session, no chunking, no status queries. Single Google round trip.
+// Used by the panel server for the /api/drive/upload-small fast path:
+// the browser POSTs the small file to the panel (fast — Railway is
+// reachable), the panel forwards it to Google in one call. Small files
+// never touch the flaky browser->Google direct path, so a 0.1MB image
+// cannot stall for minutes on a hung chunk PUT.
+export async function uploadSmallFile(accessToken, { name, mimeType, parents, buffer }) {
+  const data = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+  const boundary = "a4chand-drive-small-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  const meta = JSON.stringify({ name, mimeType, parents });
+  const head = Buffer.from(
+    `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`,
+    "utf8"
+  );
+  const tail = Buffer.from(`\r\n--${boundary}--\r\n`, "utf8");
+  const body = Buffer.concat([head, data, tail]);
+  const res = await fetch(`${uploadBase()}/files?uploadType=multipart&fields=id,name,webViewLink,webContentLink,size`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": `multipart/related; boundary=${boundary}` },
+    body,
+    signal: AbortSignal.timeout(60000),
+  });
+  const t = await res.text();
+  let json = null;
+  try { json = JSON.parse(t); } catch { /* non-JSON */ }
+  if (!res.ok) throw new Error(`Drive small upload failed (${res.status}): ${(json && json.error && json.error.message) || t.slice(0, 200)}`);
+  return { id: json.id, name: json.name || name, webViewLink: json.webViewLink || "", webContentLink: json.webContentLink || "", size: Number(json.size) || data.length };
 }
 
 // Upload a small text file (title/caption sheet) in one multipart request.
