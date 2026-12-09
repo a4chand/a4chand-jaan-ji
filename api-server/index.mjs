@@ -71970,6 +71970,45 @@ router4.delete("/:id", requireAuth, async (req, res) => {
   ));
   res.json({ success: true });
 });
+router4.post("/bulk-delete", requireAuth, async (req, res) => {
+  const platform = getAppPlatform(req);
+  const user = req.user;
+  const rawIds = Array.isArray(req.body?.ids) ? req.body.ids : [];
+  const ids = [...new Set(rawIds.map((v) => Number(v)).filter((v) => Number.isSafeInteger(v) && v > 0))];
+  if (ids.length === 0) {
+    res.status(400).json({ error: "No orders selected" });
+    return;
+  }
+  if (ids.length > 500) {
+    res.status(400).json({ error: "Too many orders selected (max 500)" });
+    return;
+  }
+  const found = await db.select().from(campaignsTable).where(and(
+    inArray(campaignsTable.id, ids),
+    eq(campaignsTable.platform, platform)
+  ));
+  if (found.length !== ids.length) {
+    res.status(404).json({ error: "One or more orders not found" });
+    return;
+  }
+  if (user.role !== "admin" && found.some((c) => c.userId !== user.id)) {
+    res.status(403).json({ error: "Forbidden" });
+    return;
+  }
+  await db.delete(orderSlotsTable).where(and(
+    inArray(orderSlotsTable.campaignId, ids),
+    eq(orderSlotsTable.platform, platform)
+  ));
+  await db.delete(historyTable).where(and(
+    inArray(historyTable.campaignId, ids),
+    eq(historyTable.platform, platform)
+  ));
+  await db.delete(campaignsTable).where(and(
+    inArray(campaignsTable.id, ids),
+    eq(campaignsTable.platform, platform)
+  ));
+  res.json({ success: true, deleted: ids.length });
+});
 router4.patch("/:id/pause", requireAuth, async (req, res) => {
   const platform = getAppPlatform(req);
   const user = req.user;
