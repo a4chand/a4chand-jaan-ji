@@ -17,6 +17,7 @@ import { createLoginSaver } from "./login-saver-server.mjs"; // A4 Chand Multipl
 import { applyBootSafetyPatch } from "./boot-safety-patch.mjs"; // BOOT Safety views-only quantity patch
 import { createScheduleReminder } from "./schedule-server.mjs"; // Schedule section: list/cancel/reminder only, NEVER auto-executes orders
 import { createHiddenOrders } from "./hidden-server.mjs"; // Hidden Orders: per-user hide list only, never places/deletes orders
+import { createOrderNotes } from "./order-notes-server.mjs"; // History order note/label only, never touches timing/quantity/status
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = DIR; // index.html, assets, manifest, icons live here
@@ -304,10 +305,12 @@ function autoEditorUpstreamPath(pathname, search) {
 const loginSaver = createLoginSaver({ databaseUrl: process.env.DATABASE_URL, sessionSecret: process.env.SESSION_SECRET });
 const scheduleReminder = createScheduleReminder({ databaseUrl: process.env.DATABASE_URL, sessionSecret: process.env.SESSION_SECRET });
 const hiddenOrders = createHiddenOrders({ databaseUrl: process.env.DATABASE_URL, sessionSecret: process.env.SESSION_SECRET });
+const orderNotes = createOrderNotes({ databaseUrl: process.env.DATABASE_URL, sessionSecret: process.env.SESSION_SECRET });
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://localhost");
   if (url.pathname.startsWith("/api/schedule-reminder")) { scheduleReminder.handle(req, res, url).catch((e) => { console.error("schedule-reminder", e); if (!res.headersSent) { res.writeHead(500, {"content-type":"application/json"}); } res.end(JSON.stringify({error:"Schedule server error"})); }); return; }
   if (url.pathname.startsWith("/api/hidden-orders")) { hiddenOrders.handle(req, res, url).catch((e) => { console.error("hidden-orders", e); if (!res.headersSent) { res.writeHead(500, {"content-type":"application/json"}); } res.end(JSON.stringify({error:"Hidden orders server error"})); }); return; }
+  if (url.pathname.startsWith("/api/order-notes")) { orderNotes.handle(req, res, url).catch((e) => { console.error("order-notes", e); if (!res.headersSent) { res.writeHead(500, {"content-type":"application/json"}); } res.end(JSON.stringify({error:"Order notes server error"})); }); return; }
   if (url.pathname.startsWith("/api/login-saver/")) { loginSaver.handle(req, res, url).catch((e) => { console.error("login-saver", e); if (!res.headersSent) { res.writeHead(500); } res.end(); }); return; }
   if (url.pathname.startsWith("/api/") || url.pathname === "/api") {
     const proxy = http.request({ host: "127.0.0.1", port: API_PORT, path: url.pathname + url.search, method: req.method, headers: { ...req.headers, host: `127.0.0.1:${API_PORT}` } }, (pres) => {
